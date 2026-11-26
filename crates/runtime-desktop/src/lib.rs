@@ -38,6 +38,7 @@ mod modal;
 mod notices;
 mod onboarding;
 mod os;
+mod rail;
 mod ready;
 mod recovery;
 #[cfg(windows)]
@@ -282,6 +283,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("forward", || forward::install(&image, &ix));
    feature("stream", || stream::install(&image));
    feature("os_redraw", || <os::Os as os::DesktopOs>::install(&image));
+   feature("rail", || rail::install(&image, &ix));
    #[cfg(target_os = "linux")]
    feature("shortcuts", shortcuts::linux::install);
    let walked = located::get("registry::gateway", || {
