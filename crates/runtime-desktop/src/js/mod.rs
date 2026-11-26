@@ -41,6 +41,7 @@ use crate::{
          DesktopMember,
       },
    },
+   limits,
    members::Place,
    server_tooltip,
    shortcuts,
@@ -76,6 +77,8 @@ pub struct Desktop<'js> {
    pub emoji_pickers:    RefCell<Vec<(u64, String)>>,
    /// `phoenix.messages.onStickerPick` handlers by id and plugin.
    pub sticker_pickers:  RefCell<Vec<(u64, String, Function<'js>)>>,
+   /// Holds by id and plugin for `phoenix.messages.allowLongMessages`.
+   pub long_pastes:      RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.onEvent("rowDoubleTap")` handlers by id and plugin.
    pub double_taps:      RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.hide` holds by id and plugin.
@@ -244,6 +247,11 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let mut off = registry.idle_off.borrow_mut();
    off.retain(|(_, plugin, _)| plugin != name);
    call_idle::turn_off(off.iter().map(|&(.., timer)| timer));
+
+   let mut pastes = registry.long_pastes.borrow_mut();
+   pastes.retain(|(_, plugin)| plugin != name);
+   limits::allow(!pastes.is_empty());
+   drop(pastes);
 
    commands::unload(&registry, name);
    fonts::unload(name);

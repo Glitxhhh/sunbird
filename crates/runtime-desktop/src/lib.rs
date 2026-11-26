@@ -26,6 +26,7 @@ mod headers;
 mod health;
 mod icons;
 mod js;
+mod limits;
 mod located;
 pub mod mana_theme;
 mod members;
@@ -264,6 +265,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
+   feature("limits", || limits::install(&image));
    feature("sticker", || sticker::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));

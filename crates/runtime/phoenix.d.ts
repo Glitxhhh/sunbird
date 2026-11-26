@@ -1273,6 +1273,12 @@ declare namespace Phoenix {
     /// Reactions and the rest keep the lock, and nothing else about Nitro changes. Desktop has no
     /// picker presses to report: the handler is never called there, only the unlock applies.
     onEmojiPick(handler: (emojiId: string, ctx: UiContext) => string | void): Remover;
+    /// Desktop only: while held, Phoenix no longer stops long text. A paste of more than 4000
+    /// characters lands in the message box instead of becoming a `message.txt` upload, and a
+    /// message past the 2000 (4000 with Nitro) limit is sent to `onSend` without the "too long"
+    /// modal, so a plugin can split it. Phoenix's own counter then no longer shows a negative
+    /// remainder. Release it to put the limits back. On a phone this does nothing.
+    allowLongMessages(): Remover;
     /// Runs when a sticker is pressed in the picker under the message box, with its id. Return
     /// `true` to take the press, so Phoenix neither sends the sticker nor shows a Nitro ad, or
     /// nothing to leave it to Phoenix. Desktop also runs it for stickers sent from autocomplete,

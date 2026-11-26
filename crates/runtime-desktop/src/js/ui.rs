@@ -80,6 +80,7 @@ use crate::{
          Outcome,
       },
    },
+   limits,
    members::Place,
    modal::{
       self,
@@ -1844,6 +1845,11 @@ pub fn desktop_patch_api<'js>(
          move |ctx: Ctx<'js>, function: Function<'js>| on_sticker_pick(&ctx, &name, function),
       )?,
    )?;
+   let name = plugin.to_owned();
+   messages.set(
+      "allowLongMessages",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| allow_long_messages(&ctx, &name))?,
+   )?;
    api.set("commands", commands::object(ctx, plugin)?)?;
    api.set("fonts", crate::js::fonts::object(ctx, plugin)?)?;
    api.set("themes", crate::js::themes::object(ctx, plugin)?)?;
@@ -2392,6 +2398,28 @@ pub fn on_send<'js>(
             .interceptors
             .borrow_mut()
             .retain(|(existing, ..)| *existing != id);
+      }
+   })
+}
+
+fn allow_long_messages<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
+   static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+   let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+   let registry = ctx
+      .userdata::<Desktop<'js>>()
+      .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
+   registry
+      .long_pastes
+      .borrow_mut()
+      .push((id, plugin.to_owned()));
+   limits::allow(true);
+   drop(registry);
+   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         let mut holds = registry.long_pastes.borrow_mut();
+         holds.retain(|(existing, _)| *existing != id);
+         limits::allow(!holds.is_empty());
       }
    })
 }
