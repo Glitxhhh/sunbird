@@ -1037,6 +1037,8 @@ declare namespace Phoenix {
     enqueue<P>(sig: Sig<P>, payload: Partial<P>): void;
     /// Present with `messages`.
     readonly messages: Messages;
+    readonly stream: Stream;
+    readonly appearance: Appearance;
     /// The raw view tree methods are present with `hooks`. Icon URLs must point at Discord's CDN
     /// without `http`.
     readonly ui: Ui;
@@ -1299,6 +1301,21 @@ declare namespace Phoenix {
     /// and while a handler exists, a sticker needing Nitro that no handler takes goes to Discord,
     /// which refuses it.
     onStickerPick(handler: (stickerId: string, ctx: UiContext) => boolean | void): Remover;
+  }
+
+  interface Stream {
+    /// Unlocks Go Live resolutions and framerates normally gated behind Nitro or server boost
+    /// tiers (1080p, 1440p, Source, 60 FPS) on Desktop Phoenix while the handle is active.
+    /// No-op on mobile.
+    unlockQuality(): Remover;
+  }
+
+  interface Appearance {
+    /// Unlocks Nitro color themes and app icons in User Settings, Appearance on Desktop Phoenix
+    /// while the handle is active. They apply on this client only. App icons stay locked when
+    /// Discord's premium feature lists differ from the ones their id was measured on. No-op on
+    /// mobile.
+    unlockNitro(): Remover;
   }
 
   /// `channelId` is the open channel, `reply` posts a local message there.

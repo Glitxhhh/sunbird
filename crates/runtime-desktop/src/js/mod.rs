@@ -52,6 +52,7 @@ use crate::{
       Tweak,
    },
    sticker,
+   stream,
    toolbar,
 };
 
@@ -107,6 +108,10 @@ pub struct Desktop<'js> {
    pub idle_off:         RefCell<Vec<(u64, String, Timer)>>,
    /// `phoenix.commands.register` commands by lowercase name.
    pub commands:         RefCell<HashMap<String, Registered<'js>>>,
+   /// `phoenix.stream.unlockQuality` handles by id and plugin.
+   pub stream_unlocks:     RefCell<Vec<(u64, String)>>,
+   /// `phoenix.appearance.unlockNitro` handles by id and plugin.
+   pub appearance_unlocks: RefCell<Vec<(u64, String)>>,
 }
 
 impl<'js> Desktop<'js> {
@@ -274,6 +279,14 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    commands::unload(&registry, name);
    fonts::unload(name);
    themes::unload(name);
+   let mut stream_unlocks = registry.stream_unlocks.borrow_mut();
+   stream_unlocks.retain(|(_, plugin)| plugin != name);
+   stream::unlock(!stream_unlocks.is_empty());
+   drop(stream_unlocks);
+
+   let mut appearance_unlocks = registry.appearance_unlocks.borrow_mut();
+   appearance_unlocks.retain(|(_, plugin)| plugin != name);
+   stream::unlock_appearance(!appearance_unlocks.is_empty());
 }
 
 /// Drops `name`'s GIF picker registrations.

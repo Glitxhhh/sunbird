@@ -49,6 +49,8 @@ mod sidebar;
 mod spotify;
 mod staff;
 mod sticker;
+mod stream;
+mod theme_css;
 mod toolbar;
 
 use std::{
@@ -278,6 +280,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
    feature("forward", || forward::install(&image, &ix));
+   feature("stream", || stream::install(&image));
    feature("os_redraw", || <os::Os as os::DesktopOs>::install(&image));
    #[cfg(target_os = "linux")]
    feature("shortcuts", shortcuts::linux::install);
