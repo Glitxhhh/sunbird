@@ -2489,6 +2489,7 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
             title:   setting.description.clone(),
             buttons: vec![page_button(&setting.title, false, move || {
                phoenix_runtime::press(&plugin, &key);
+               refresh_plugin_page(&plugin);
             })],
          }
       },
