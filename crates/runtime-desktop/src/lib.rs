@@ -13,6 +13,7 @@ mod composer;
 mod config;
 mod context_menu;
 mod gif_menu;
+mod gif_search;
 mod counts;
 mod discord;
 mod discord_version;
@@ -245,6 +246,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("double_click", || double_click::pane::install(&ix));
    feature("client_commands", || client_commands::install(&image, &ix));
    feature("gif_menu", || gif_menu::install(&image));
+   feature("gif_search", || gif_search::install(&image));
    // Before accessories hooks `MessageRow::render`, whose prologue the header
    // locators check.
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
