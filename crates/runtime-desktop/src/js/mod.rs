@@ -33,6 +33,7 @@ use crate::{
    },
    double_click,
    emoji,
+   forward,
    js::{
       commands::Registered,
       ui::{
@@ -92,6 +93,8 @@ pub struct Desktop<'js> {
    pub collapses:        RefCell<Vec<(u64, String)>>,
    /// `phoenix.spotify` holds by id, plugin and tweak.
    pub spotify:          RefCell<Vec<(u64, String, Tweak)>>,
+   /// `phoenix.ui.disableForwardFollow` holds by id and plugin.
+   pub forward_follows: RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
    pub header_buttons:   RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addComposerButton` presses by id and plugin.
@@ -219,6 +222,14 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       let held = plugin == name;
       if held {
          spotify::release(tweak);
+      }
+      !held
+   });
+
+   registry.forward_follows.borrow_mut().retain(|(_, plugin)| {
+      let held = plugin == name;
+      if held {
+         forward::disable(false);
       }
       !held
    });
