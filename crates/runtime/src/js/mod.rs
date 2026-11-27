@@ -196,6 +196,26 @@ impl Budget {
    }
 }
 
+/// What [`Engine::install`] does with new code that failed to start.
+enum Failed {
+   /// The version before it ran, so it runs again.
+   RunPrevious(Loaded),
+   /// The version before it failed too, so the newer code stays.
+   KeepNew,
+   /// There was no version before it.
+   Drop,
+}
+
+impl Failed {
+   fn after(previous: Option<Loaded>) -> Self {
+      match previous {
+         Some(previous) if matches!(previous.state, PluginState::On) => Self::RunPrevious(previous),
+         Some(_) => Self::KeepNew,
+         None => Self::Drop,
+      }
+   }
+}
+
 #[derive(Clone)]
 struct Loaded {
    source: String,
@@ -630,15 +650,15 @@ impl Engine {
       else {
          return Ok(());
       };
-      match previous {
-         Some(previous) if matches!(previous.state, PluginState::On) => {
+      match Failed::after(previous) {
+         Failed::RunPrevious(previous) => {
             self.unload(name);
             self.plugins.insert(name.to_owned(), previous);
             self.eval(name);
             Err(error)
          },
-         Some(_) => Ok(()),
-         None => {
+         Failed::KeepNew => Ok(()),
+         Failed::Drop => {
             self.unload(name);
             self.plugins.remove(name);
             Err(error)
@@ -1144,6 +1164,19 @@ mod tests {
       let mut loaded = Loaded::new("const works = 1;".to_owned(), Origin::Installed);
       loaded.state = state;
       loaded
+   }
+
+   #[test]
+   fn failed_code_gives_way_only_to_a_version_that_ran() {
+      assert!(matches!(
+         Failed::after(Some(loaded(PluginState::On))),
+         Failed::RunPrevious(_)
+      ));
+      assert!(matches!(
+         Failed::after(Some(loaded(PluginState::Failed("old".to_owned())))),
+         Failed::KeepNew
+      ));
+      assert!(matches!(Failed::after(None), Failed::Drop));
    }
 
    #[test]

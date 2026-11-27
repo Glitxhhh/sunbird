@@ -473,15 +473,9 @@ pub fn save_source(name: &str, source: String) -> Result<(), Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    let dir = state.plugins_dir();
    let file = dir.join(format!("{name}.js"));
-   // Written beside the plugin first, so a crash leaves its file whole.
+   // Written beside the plugin first, so a crash mid-write leaves its file whole.
    let pending = dir.join(format!(".{name}.pending"));
-   let write = || {
-      std::fs::create_dir_all(&dir)?;
-      let mut handle = std::fs::File::create(&pending)?;
-      std::io::Write::write_all(&mut handle, source.as_bytes())?;
-      handle.sync_all()
-   };
-   write().map_err(io_error(&pending))?;
+   write_synced(&dir, &pending, &source).map_err(io_error(&pending))?;
    let started = engine().map_or(Ok(()), |mut engine| engine.install(name, source));
    if let Err(message) = started {
       let _ = std::fs::remove_file(&pending);
@@ -491,6 +485,13 @@ pub fn save_source(name: &str, source: String) -> Result<(), Error> {
       });
    }
    std::fs::rename(&pending, &file).map_err(io_error(&file))
+}
+
+fn write_synced(dir: &Path, file: &Path, text: &str) -> std::io::Result<()> {
+   std::fs::create_dir_all(dir)?;
+   let mut handle = std::fs::File::create(file)?;
+   std::io::Write::write_all(&mut handle, text.as_bytes())?;
+   handle.sync_all()
 }
 
 /// A plugin's current code.
