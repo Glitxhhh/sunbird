@@ -63,12 +63,26 @@ interface Clock {
    lastPosition: number;
 }
 
-export function navidrome(settings: Settings, fetch: Caller, presence: Phoenix.RichPresence) {
-   let clock: Clock | undefined;
-   let art: { key: string; url?: string; expires: number } | undefined;
-   let fetchingArt = false;
+interface Artwork {
+   url?: string;
+   expires: number;
+   pending?: Promise<string | undefined>;
+   refreshRequested?: boolean;
+}
 
-   function artwork(track: Track, base: string, username: string, params: string): string | undefined {
+export function navidrome(
+   settings: Settings,
+   fetch: Caller,
+   presence: Phoenix.RichPresence,
+   onArtworkReady: () => void,
+) {
+   let clock: Clock | undefined;
+   const covers = new Map<string, Artwork>();
+   let pendingCovers = 0;
+   let currentCoverKey: string | undefined;
+
+   async function artwork(track: Track, base: string, username: string, params: string): Promise<string | undefined> {
+      currentCoverKey = undefined;
       if (settings.nd_albumArtMode === "public") {
          return publicImage(settings.nd_publicCoverUrl
             .replaceAll("{coverArt}", encodeURIComponent(track.coverArt ?? ""))
@@ -104,16 +118,50 @@ export function navidrome(settings: Settings, fetch: Caller, presence: Phoenix.R
       } else {
          return;
       }
-      const now = Date.now();
-      if (art?.key === key && now < art.expires) return art.url;
-      if (!fetchingArt) {
-         fetchingArt = true;
-         void lookup().catch(() => undefined).then(url => {
-            art = { key, url, expires: Date.now() + (url ? 3_600_000 : 60_000) };
-            fetchingArt = false;
-         });
+      currentCoverKey = key;
+      const cached = covers.get(key);
+      if (cached?.pending || (cached && Date.now() < cached.expires)) {
+         covers.delete(key);
+         covers.set(key, cached);
+         return coverForActivity(cached, key);
       }
-      return art?.key === key ? art.url : undefined;
+      // A slow lookup for the preceding track should not hold up the new track.
+      if (pendingCovers >= 2) return cached?.url;
+      const entry: Artwork = { expires: 0, url: cached?.url };
+      pendingCovers++;
+      entry.pending = lookup().catch(() => undefined).then(url => {
+         entry.url = url ?? entry.url;
+         entry.expires = Date.now() + (url ? 3_600_000 : 60_000);
+         entry.pending = undefined;
+         pendingCovers--;
+         if (entry.refreshRequested && url && currentCoverKey === key) onArtworkReady();
+         return entry.url;
+      });
+      covers.delete(key);
+      covers.set(key, entry);
+      if (covers.size > 32) {
+         for (const [oldest, cover] of covers) {
+            if (!cover.pending) {
+               covers.delete(oldest);
+               break;
+            }
+         }
+      }
+      return coverForActivity(entry, key);
+   }
+
+   async function coverForActivity(entry: Artwork, key: string): Promise<string | undefined> {
+      if (entry.url || !entry.pending) return entry.url;
+      const url = await Promise.race([
+         entry.pending,
+         phoenix.sleep(300).then(() => null),
+      ]);
+      if (url === null) {
+         // A slow cover can arrive after the activity. Refresh it without waiting for the next poll.
+         entry.refreshRequested = currentCoverKey === key;
+         return entry.url;
+      }
+      return url;
    }
 
    function timestamps(track: Track, paused: boolean, now: number): Activity["timestamps"] | null {
@@ -157,6 +205,7 @@ export function navidrome(settings: Settings, fetch: Caller, presence: Phoenix.R
       const username = settings.nd_username.trim();
       if (!base || !username || !(settings.nd_apiKey || settings.nd_password)) {
          clock = undefined;
+         currentCoverKey = undefined;
          return null;
       }
       let auth: Record<string, string>;
@@ -175,12 +224,16 @@ export function navidrome(settings: Settings, fetch: Caller, presence: Phoenix.R
       const track = entries.find(entry => entry.state?.toLowerCase() !== "paused") ?? entries[0];
       if (!track) {
          clock = undefined;
+         currentCoverKey = undefined;
          return null;
       }
 
       const paused = track.state?.toLowerCase() === "paused";
       const time = timestamps(track, paused, Date.now());
-      if (time === null) return null;
+      if (time === null) {
+         currentCoverKey = undefined;
+         return null;
+      }
       const fields = {
          song: track.title, artist: track.artist, album: settings.nd_showAlbum ? track.album : undefined, year: track.year,
          quality: [track.suffix?.toUpperCase(), track.bitRate ? `${track.bitRate} kbps` : undefined].filter(Boolean).join(" "),
@@ -190,7 +243,7 @@ export function navidrome(settings: Settings, fetch: Caller, presence: Phoenix.R
       const app = settings.nd_clientId.trim() || "1470554657506984069";
       const details = template(settings.nd_detailsString, fields) ?? template(settings.nd_nameString, fields);
       const artist = template(settings.nd_stateString, fields);
-      const cover = artwork(track, base, username, params);
+      const cover = await artwork(track, base, username, params);
       return {
          app,
          activity: {

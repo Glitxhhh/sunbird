@@ -40,6 +40,7 @@ function start(rpc: Phoenix.RichPresence) {
    const statuses = { abs: status(), tosu: status(), sfm: status(), jf: status(), gr: status(), nd: status(), px: status() };
    let stopped = false;
    let scheduler = false;
+   let navidromeArtworkReady = false;
 
    for (const [key, spec] of Object.entries(schema)) {
       Object.assign(spec, { onChange: () => changed(key) });
@@ -58,8 +59,15 @@ function start(rpc: Phoenix.RichPresence) {
       void run();
    }
 
-   // use a single scheduler to avoid overlapping requests to any provider
+   // Use a single scheduler to avoid overlapping requests to any provider.
    const fetch: Caller = (url, init) => phoenix.fetch(url, init);
+   const navidromeProvider: Provider = {
+      key: "nd",
+      title: "Navidrome",
+      poll: navidrome(settings, fetch, rpc, refreshNavidromeArtwork),
+      interval: () => Number(settings.nd_refreshInterval),
+      configured: () => !!(settings.nd_serverUrl && settings.nd_username && (settings.nd_apiKey || settings.nd_password)),
+   };
    const suppliers: Provider[] = [
       { key: "abs", title: "Audiobookshelf", poll: audiobookshelf(settings, fetch), interval: () => 10,
          configured: () => !!(settings.abs_serverUrl && (settings.abs_apiToken || (settings.abs_username && settings.abs_password))) },
@@ -69,8 +77,7 @@ function start(rpc: Phoenix.RichPresence) {
          configured: () => !!(settings.jf_serverUrl && settings.jf_apiKey && settings.jf_userId) },
       { key: "gr", title: "Gensokyo Radio", poll: () => gensokyoRadio(fetch), interval: () => settings.gr_refreshInterval,
          configured: () => true },
-      { key: "nd", title: "Navidrome", poll: navidrome(settings, fetch, rpc), interval: () => Number(settings.nd_refreshInterval),
-         configured: () => !!(settings.nd_serverUrl && settings.nd_username && (settings.nd_apiKey || settings.nd_password)) },
+      navidromeProvider,
       { key: "px", title: "Plex", poll: () => plex(settings, fetch), interval: () => 10,
          configured: () => !!(settings.px_serverUrl && settings.px_token && settings.px_username) },
       { key: "sfm", title: "Stats.fm", poll: () => statsfm(settings, fetch), interval: () => 10,
@@ -88,6 +95,12 @@ function start(rpc: Phoenix.RichPresence) {
    function suppressed(provider: Provider): boolean {
       return provider.key === "sfm" && settings.sfm_yieldToOtherProviders &&
          suppliers.some(other => other.key !== "sfm" && enabled(other) && statuses[other.key].sent !== undefined);
+   }
+
+   function refreshNavidromeArtwork() {
+      if (stopped || !enabled(navidromeProvider) || statuses.nd.errors) return;
+      navidromeArtworkReady = statuses.nd.running;
+      if (!navidromeArtworkReady) void poll(navidromeProvider);
    }
 
    async function clear(key: Slot, state: Status) {
@@ -144,6 +157,10 @@ function start(rpc: Phoenix.RichPresence) {
          state.next = state.revision === revision
             ? Math.max(startedAt + seconds(provider.interval(), minimum) * 1000, Date.now() + backoff * 1000)
             : 0;
+         if (key === "nd" && navidromeArtworkReady) {
+            navidromeArtworkReady = false;
+            if (state.revision === revision) refreshNavidromeArtwork();
+         }
       }
    }
 
