@@ -1,6 +1,6 @@
 export default {
    description: "Rich Presence for Audiobookshelf, osu! (tosu), Stats.fm, Jellyfin, Gensokyo Radio, Navidrome, and Plex",
-   version: "1.1.2",
+   version: "1.1.3",
    author: "vMohammad, AutumnVN, Crxa, SerStars, ZcraftElite, qouesm, RyanCaoDev, Prince527, creations, Star123451, dev0xz02",
    enabled: false,
    minSunbird: "2026.11.28",

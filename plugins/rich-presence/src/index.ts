@@ -153,7 +153,7 @@ function start(rpc: Phoenix.RichPresence) {
          }
          state.running = false;
          const backoff = state.errors ? Math.min(60, 5 * 2 ** state.errors) : 0;
-         const minimum = key === "nd" ? 1 : 3;
+         const minimum = key === "nd" ? 0.5 : 3;
          state.next = state.revision === revision
             ? Math.max(startedAt + seconds(provider.interval(), minimum) * 1000, Date.now() + backoff * 1000)
             : 0;
@@ -180,7 +180,8 @@ function start(rpc: Phoenix.RichPresence) {
                }
             }
             if (!scheduled) break;
-            await phoenix.sleep(1000);
+            const fastNavidrome = enabled(navidromeProvider) && settings.nd_refreshInterval === "0.5";
+            await phoenix.sleep(fastNavidrome ? 500 : 1000);
          }
       } finally {
          scheduler = false;
