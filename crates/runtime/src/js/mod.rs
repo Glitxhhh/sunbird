@@ -894,6 +894,10 @@ fn api<'js>(
       api.set("stores", stores_object(ctx)?)?;
    }
    api.set("discord", discord_object(ctx, plugin, permissions)?)?;
+   api.set(
+      "sleep",
+      Function::new(ctx.clone(), |ctx: Ctx<'js>, ms: f64| background::start_sleep(&ctx, ms))?,
+   )?;
    let granted = Arc::clone(permissions);
    api.set(
       "fetch",

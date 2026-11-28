@@ -7,7 +7,11 @@ pub mod ui;
 
 use std::{
    cell::RefCell,
-   collections::HashMap,
+   collections::{
+      BTreeMap,
+      HashMap,
+   },
+   sync::Arc,
 };
 
 use phoenix_ui_desktop::Shortcut;
@@ -15,6 +19,7 @@ use rquickjs::{
    Ctx,
    Function,
    JsLifetime,
+   Object,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -34,6 +39,10 @@ use crate::{
       DesktopMember,
    },
    members::Place,
+   presence::{
+      self,
+      Presence,
+   },
    shortcuts,
    sidebar,
    spotify::{
@@ -47,6 +56,7 @@ use crate::{
 /// next to the core's registry.
 #[derive(Default)]
 pub struct Desktop<'js> {
+   presence: RefCell<BTreeMap<String, Arc<Presence>>>,
    /// `phoenix.ui.addMessageAccessory` callbacks.
    pub accessories:    RefCell<Vec<DesktopAccessory<'js>>>,
    /// `phoenix.ui.addMemberDecoration` callbacks.
@@ -94,6 +104,20 @@ unsafe impl<'js> JsLifetime<'js> for Desktop<'js> {
    type Changed<'to> = Desktop<'to>;
 }
 
+pub fn add_presence<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   api: &Object<'js>,
+) -> rquickjs::Result<()> {
+   let registry = ctx
+      .userdata::<Desktop<'js>>()
+      .ok_or_else(|| rquickjs::Exception::throw_internal(ctx, "no desktop registry"))?;
+   let presence = Arc::new(Presence::default());
+   api.set("presence", presence::object(ctx, &presence)?)?;
+   registry.presence.borrow_mut().insert(plugin.to_owned(), presence);
+   Ok(())
+}
+
 /// Drops the accessories, member decorations, context menu actions, open page
 /// callbacks, banners, emoji pick handlers, hidden counts, sidebar collapses,
 /// header buttons and shortcuts `name` registered and redraws Discord without
@@ -102,6 +126,9 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
       return;
    };
+   if let Some(presence) = registry.presence.borrow_mut().remove(name) {
+      presence.close();
+   }
    let mut list = registry.accessories.borrow_mut();
    let before = list.len();
    list.retain(|entry| entry.plugin != name);

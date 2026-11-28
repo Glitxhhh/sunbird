@@ -29,7 +29,7 @@ use crate::banner;
 
 #[derive(Debug, flub::Error)]
 pub enum PermissionError {
-   #[error("@permissions: {0} is not one of gateway, discord, http, messages, hooks")]
+   #[error("@permissions: {0} is not one of gateway, discord, http, messages, presence, hooks")]
    Unknown(String),
 }
 
@@ -44,8 +44,10 @@ pub enum Permission {
    Http,
    /// Reading and rewriting message and composer text.
    Messages,
-   /// Host modules, the raw view tree and outgoing gateway frames. Implies the
-   /// rest.
+   /// Publishing Discord activity through the local desktop RPC socket.
+   Presence,
+   /// Host modules, the raw view tree and outgoing gateway frames. Includes the
+   /// gateway, Discord, HTTP and messages permissions.
    Hooks,
 }
 
@@ -57,6 +59,7 @@ impl Permission {
          Self::Discord => "Discord API",
          Self::Http => "Web requests",
          Self::Messages => "Messages",
+         Self::Presence => "Rich Presence",
          Self::Hooks => "Hooks",
       }
    }
@@ -68,6 +71,7 @@ impl Permission {
          Self::Discord => "any request as you",
          Self::Http => "any host",
          Self::Messages => "read and rewrite",
+         Self::Presence => "publish local activity",
          Self::Hooks => "full access",
       }
    }
@@ -80,6 +84,7 @@ impl fmt::Display for Permission {
          Self::Discord => "discord",
          Self::Http => "http",
          Self::Messages => "messages",
+         Self::Presence => "presence",
          Self::Hooks => "hooks",
       })
    }
@@ -94,6 +99,7 @@ impl FromStr for Permission {
          "discord" => Ok(Self::Discord),
          "http" => Ok(Self::Http),
          "messages" => Ok(Self::Messages),
+         "presence" => Ok(Self::Presence),
          "hooks" => Ok(Self::Hooks),
          _ => Err(PermissionError::Unknown(name.to_owned())),
       }
@@ -394,7 +400,8 @@ impl Permissions {
       match self {
          Self::Console => true,
          Self::Declared(declared) => {
-            declared.contains(&permission) || declared.contains(&Permission::Hooks)
+            declared.contains(&permission)
+               || (permission != Permission::Presence && declared.contains(&Permission::Hooks))
          },
       }
    }

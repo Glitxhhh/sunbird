@@ -125,6 +125,12 @@ pub(crate) const ACCENT: i64 = 0xFF23_A55A;
 
 impl Platform for Mobile {
    fn send(&self, request: &Request) -> Result<Response, FetchError> {
+      if !request.follow_redirects {
+         return Err(FetchError::Platform {
+            url: "fetch".to_owned(),
+            message: "manual redirects are available on desktop".to_owned(),
+         });
+      }
       #[cfg(target_os = "android")]
       return fetch::send(request);
       #[cfg(target_os = "ios")]

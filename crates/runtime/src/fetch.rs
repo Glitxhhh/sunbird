@@ -26,6 +26,7 @@ pub struct Request {
    pub method:  String,
    pub headers: Vec<(String, String)>,
    pub body:    Option<Vec<u8>>,
+   pub follow_redirects: bool,
 }
 
 pub struct Response {
@@ -45,6 +46,7 @@ pub fn get_with(url: &str, headers: Vec<(String, String)>) -> Result<Vec<u8>, Fe
       method: "GET".to_owned(),
       headers,
       body: None,
+      follow_redirects: true,
    })?;
    if !(200..300).contains(&response.status) {
       return Err(FetchError::Status {

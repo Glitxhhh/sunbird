@@ -20,6 +20,8 @@ const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
 const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000;
 const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+const WINHTTP_REDIRECT_POLICY_NEVER: u32 = 0;
 const INTERNET_SCHEME_HTTP: i32 = 1;
 const INTERNET_SCHEME_HTTPS: i32 = 2;
 
@@ -95,6 +97,7 @@ unsafe extern "system" {
       total_len: u32,
       context: usize,
    ) -> i32;
+   fn WinHttpSetOption(handle: *mut c_void, option: u32, buffer: *const c_void, size: u32) -> i32;
    fn WinHttpReceiveResponse(request: *mut c_void, reserved: *mut c_void) -> i32;
    fn WinHttpQueryHeaders(
       request: *mut c_void,
@@ -233,6 +236,14 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
    });
    if req.0.is_null() {
       return Err(os_err(url, "WinHttpOpenRequest"));
+   }
+
+   if !request.follow_redirects {
+      let policy = WINHTTP_REDIRECT_POLICY_NEVER;
+      // SAFETY: req is live, and the option reads one DWORD synchronously.
+      if unsafe { WinHttpSetOption(req.0, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const policy).cast(), 4) } == 0 {
+         return Err(os_err(url, "WinHttpSetOption"));
+      }
    }
 
    for (name, value) in &request.headers {

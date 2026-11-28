@@ -248,7 +248,7 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
       // Never from https down to http, where session headers would go out
       // in the clear, as WinHTTP refuses too.
       set_long(CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS),
-      set_long(CURLOPT_FOLLOWLOCATION, 1),
+      set_long(CURLOPT_FOLLOWLOCATION, c_long::from(request.follow_redirects)),
       set_long(CURLOPT_MAXREDIRS, 10),
       set_long(CURLOPT_NOSIGNAL, 1),
       set_long(CURLOPT_CONNECTTIMEOUT_MS, c_long::from(TIMEOUT_MS)),

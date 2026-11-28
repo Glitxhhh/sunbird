@@ -33,6 +33,7 @@ mod modal;
 mod notices;
 mod onboarding;
 mod os;
+mod presence;
 mod ready;
 mod recovery;
 #[cfg(windows)]
@@ -75,7 +76,10 @@ use phoenix_runtime::{
       Request,
       Response,
    },
-   permissions::Permissions,
+   permissions::{
+      Permission,
+      Permissions,
+   },
    remote::{
       self,
       Done,
@@ -499,10 +503,13 @@ impl Platform for Desktop {
       &self,
       ctx: &Ctx<'js>,
       plugin: &str,
-      _permissions: &Permissions,
+      permissions: &Permissions,
       api: &Object<'js>,
       messages: &Object<'js>,
    ) -> rquickjs::Result<()> {
+      if permissions.allows(Permission::Presence) {
+         js::add_presence(ctx, plugin, api)?;
+      }
       js::ui::desktop_patch_api(ctx, plugin, api, messages)
    }
 
