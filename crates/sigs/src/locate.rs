@@ -194,11 +194,15 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| gpui::gpui(ix).map(|found| format!("{found:x?}")),
    },
-   #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+   #[cfg(any(
+      target_arch = "x86_64",
+      target_os = "macos",
+      all(target_os = "linux", target_arch = "aarch64")
+   ))]
    Locator {
       name:     "composer buttons",
       families: DESKTOP,
-      run:      |ix| composer::composer_buttons(ix).map(|func| format!("{func:#x}")),
+      run:      |ix| composer::composer_buttons(ix).and_then(|func| hookable(ix, func)),
    },
    #[cfg(any(
       target_arch = "x86_64",

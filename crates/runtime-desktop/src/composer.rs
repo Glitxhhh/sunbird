@@ -115,20 +115,16 @@ pub mod buttons {
       accessories,
       gpui,
       gpui::{
-         BtnSize,
-         BtnVariant,
          RawAnyElement,
          RawDiv,
          RcFnVtbl,
          W_FULL,
-         build_raw_button,
          flex,
          gpui_px,
          gpui_rems,
          h_row,
          push_any,
          push_div,
-         push_raw_button,
          raw_div,
          str_to_any,
          style_div,
@@ -211,9 +207,21 @@ pub mod buttons {
 
    static ORIG_ID: OnceLock<DivIdFn> = OnceLock::new();
 
+   #[derive(Clone, Copy, PartialEq, Eq)]
+   enum Bar {
+      Outside,
+      Searching,
+      Joined,
+   }
+
    thread_local! {
-      /// Whether this thread is inside the chat bar's render.
-      static IN_BAR: Cell<bool> = const { Cell::new(false) };
+      static IN_BAR: Cell<Bar> = const { Cell::new(Bar::Outside) };
+   }
+
+   fn render_bar<T>(render: impl FnOnce() -> T) -> (T, bool) {
+      let previous = IN_BAR.replace(Bar::Searching);
+      let out = render();
+      (out, IN_BAR.replace(previous) == Bar::Joined)
    }
 
    /// The emoji button's wrapper, which the plugin buttons join.
@@ -227,6 +235,7 @@ pub mod buttons {
    /// The bar puts less before the emoji button's wrapper than between its
    /// other buttons, measured 0.375rem short.
    const LEAD_REMS: f32 = 0.375;
+   const ALIGN_CENTER: u8 = 4;
    /// `CursorStyle::PointingHand`.
    const CURSOR_POINTING_HAND: u8 = 5;
 
@@ -262,56 +271,81 @@ pub mod buttons {
          .expect("the detour only runs once ORIG_ID is set");
       // SAFETY: forwards `Div::id`'s own arguments.
       let out = unsafe { orig(out, div, id, len) };
-      if IN_BAR.get()
+      if IN_BAR.get() == Bar::Searching
          && !out.is_null()
          && !id.is_null()
          && len == ANCHOR.len()
          // SAFETY: the id, `len` bytes.
          && unsafe { std::slice::from_raw_parts(id, len) } == ANCHOR
       {
-         let _ = panic::catch_unwind(AssertUnwindSafe(|| join(out)));
+         IN_BAR.set(Bar::Joined);
+         if !panic::catch_unwind(AssertUnwindSafe(|| join(out))).unwrap_or(false) {
+            IN_BAR.set(Bar::Searching);
+         }
       }
       out
    }
 
    /// Lays the emoji button's wrapper out as a row and puts the plugin buttons
    /// in it, ahead of the emoji button Discord adds next.
-   fn join(wrapper: *mut RawDiv) {
-      const ALIGN_CENTER: u8 = 4;
-      let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
-      if buttons.is_empty() {
-         return;
-      }
+   fn join(wrapper: *mut RawDiv) -> bool {
+      let Some(ours) = plugin_row() else {
+         return false;
+      };
       // SAFETY: `wrapper` holds the div `Div::id` just returned, and gets back
       // the div it becomes.
       let div = unsafe { ptr::read(wrapper) };
       let Some(mut div) = flex(div) else {
-         return;
+         return false;
       };
       style_div(&mut div, |s| {
          s.lengths(&s.at.gap, gpui_rems(EMOJI_GAP_REMS));
          s.set(s.at.align_items, ALIGN_CENTER);
       });
-      let Some(mut ours) = h_row(0.0, false) else {
-         return;
-      };
-      style_div(&mut ours, |s| {
-         s.lengths(&s.at.gap, gpui_rems(GAP_REMS));
-         s.length(s.at.padding[3], gpui_rems(LEAD_REMS));
-      });
-      for button in buttons.iter() {
-         if let Some(cell) = icon_button(button) {
-            if let Some(found) = CLICKABLE.get() {
-               push_any(&mut ours, &mut tooltipped(cell, button, found));
-            } else {
-               ours = push_div(ours, cell);
-            }
-         }
-      }
-      drop(buttons);
       div = push_div(div, ours);
       // SAFETY: as above.
       unsafe { ptr::write(wrapper, div) };
+      true
+   }
+
+   fn plugin_row() -> Option<RawDiv> {
+      let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
+      if buttons.is_empty() {
+         return None;
+      }
+      let mut row = h_row(0.0, false)?;
+      style_div(&mut row, |s| {
+         s.lengths(&s.at.gap, gpui_rems(GAP_REMS));
+         s.length(s.at.padding[3], gpui_rems(LEAD_REMS));
+         s.float(s.at.flex_shrink, 0.0);
+      });
+      let mut drawn = false;
+      for button in buttons.iter() {
+         if let Some(cell) = icon_button(button) {
+            if let Some(found) = CLICKABLE.get() {
+               push_any(&mut row, &mut tooltipped(cell, button, found));
+            } else {
+               row = push_div(row, cell);
+            }
+            drawn = true;
+         } else if let Some(built) = gpui::build_raw_button(
+            &format!("sunbird-composer-{}", button.id),
+            &button.label,
+            if button.tint.is_some() {
+               gpui::BtnVariant::Primary
+            } else {
+               gpui::BtnVariant::Secondary
+            },
+            gpui::BtnSize::Small,
+            &raw const PRESS_VTBL,
+            button.id,
+         ) {
+            row = gpui::push_raw_button(row, built);
+            drawn = true;
+         }
+      }
+      drop(buttons);
+      drawn.then_some(row)
    }
 
    /// Mana's `Clickable`, which the buttons sit in for their tooltips.
@@ -397,11 +431,18 @@ pub mod buttons {
    /// A button drawn like the chat bar's own: its icon in Discord's
    /// interactive icon color, or the plugin's tint while it has one.
    fn icon_button(button: &Button) -> Option<RawDiv> {
+      if !gpui::supports_push_any() {
+         return None;
+      }
       let color = button.tint.map_or_else(
          || crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().icon, None),
          gpui::argb_to_hsla,
       );
       let mut cell = h_row(0.0, false)?;
+      // The id is never 0, so the data pointer is never null.
+      if !modal::listen_mouse_down(&mut cell, button.id as *mut u8, &MOUSE_VTBL) {
+         return None;
+      }
       style_div(&mut cell, |s| {
          s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
       });
@@ -421,8 +462,6 @@ pub mod buttons {
          push_any(&mut label, &mut text);
          cell = push_div(cell, label);
       }
-      // The id is never 0, so the data pointer is never null.
-      modal::listen_mouse_down(&mut cell, button.id as *mut u8, &MOUSE_VTBL);
       Some(cell)
    }
 
@@ -464,53 +503,37 @@ pub mod buttons {
       a4: usize,
    ) -> RawAnyElement {
       let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
-      // The emoji button's wrapper is named while the bar renders.
-      IN_BAR.set(true);
-      // SAFETY: forwards every argument to the render.
-      let mut out = unsafe { orig(a0, a1, a2, a3, a4) };
-      IN_BAR.set(false);
-      let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(&raw mut out)));
+      let (mut out, joined) = render_bar(|| {
+         // SAFETY: forwards every argument to the render.
+         unsafe { orig(a0, a1, a2, a3, a4) }
+      });
+      if !joined {
+         let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(&raw mut out)));
+      }
       out
    }
 
-   /// Puts the plugin buttons in a row ahead of the element `sret` holds, on
-   /// desktops without the `Div::id` hook.
+   /// Places the same controls ahead of the native bar when this render
+   /// does not build the emoji wrapper through the hooked `Div::id`.
    fn decorate(sret: *mut RawAnyElement) {
-      // Where the buttons join the emoji button, the bar is left as is.
-      if ORIG_ID.get().is_some() {
+      if !gpui::supports_push_any() {
          return;
       }
-      let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
-      if buttons.is_empty() {
-         return;
-      }
-      let Some(mut row) = h_row(4.0, false) else {
+      let Some(controls) = plugin_row() else {
          return;
       };
-      for button in buttons.iter() {
-         let variant = if button.tint.is_some() {
-            BtnVariant::Primary
-         } else {
-            BtnVariant::Secondary
-         };
-         let id = format!("sunbird-composer-{}", button.id);
-         if let Some(built) = build_raw_button(
-            &id,
-            &button.label,
-            variant,
-            BtnSize::Small,
-            &raw const PRESS_VTBL,
-            button.id,
-         ) {
-            row = push_raw_button(row, built);
-         }
-      }
-      drop(buttons);
+      let Some(mut row) = h_row(0.0, false) else {
+         return;
+      };
       let Some(mut bar) = raw_div() else {
          return;
       };
       // The bar fills its parent, so it shrinks to the width the buttons leave.
-      style_div(&mut row, |style| style.length(style.at.size[0], W_FULL));
+      style_div(&mut row, |style| {
+         style.length(style.at.size[0], W_FULL);
+         style.lengths(&style.at.gap, gpui_rems(EMOJI_GAP_REMS));
+         style.set(style.at.align_items, ALIGN_CENTER);
+      });
       style_div(&mut bar, |style| {
          style.length(style.at.size[0], W_FULL);
          style.length(style.at.min_size[0], gpui_px(0.0));
@@ -524,7 +547,7 @@ pub mod buttons {
          unsafe { ptr::write(sret, orig) };
          return;
       }
-      write_any(push_div(row, bar), sret);
+      write_any(push_div(push_div(row, controls), bar), sret);
    }
 
    static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
@@ -567,5 +590,27 @@ pub mod buttons {
             });
          tx
       })
+   }
+
+   #[cfg(test)]
+   mod tests {
+      use super::{Bar, IN_BAR, render_bar};
+
+      #[test]
+      fn an_unmatched_render_uses_the_fallback() {
+         assert!(!render_bar(|| ()).1);
+         assert!(render_bar(|| IN_BAR.set(Bar::Joined)).1);
+         assert!(!render_bar(|| ()).1);
+         assert!(IN_BAR.get() == Bar::Outside);
+      }
+
+      #[test]
+      fn a_nested_render_does_not_report_a_join_for_the_outer_bar() {
+         let ((), joined) = render_bar(|| {
+            assert!(render_bar(|| IN_BAR.set(Bar::Joined)).1);
+            assert!(IN_BAR.get() == Bar::Searching);
+         });
+         assert!(!joined);
+      }
    }
 }
