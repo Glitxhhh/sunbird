@@ -92,7 +92,7 @@ export const schema = {
    nd_detailsString: field("Navidrome track line", "{song}"),
    nd_stateString: field("Navidrome artist line", "{artist}"),
    nd_largeTextString: field("Navidrome album line", "{album}"),
-   nd_statusDisplayType: select("Navidrome profile status line", { off: "App name", track: "Track line", artist: "Artist line" }, "off"),
+   nd_statusDisplayType: select("Navidrome member list status", { off: "App name", artist: "Artist line", track: "Song line" }, "off"),
    nd_hideOnPause: toggle("Navidrome hide on pause", true),
 };
 

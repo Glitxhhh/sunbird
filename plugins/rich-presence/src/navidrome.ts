@@ -238,11 +238,12 @@ export function navidrome(
          song: track.title, artist: track.artist, album: settings.nd_showAlbum ? track.album : undefined, year: track.year,
          quality: [track.suffix?.toUpperCase(), track.bitRate ? `${track.bitRate} kbps` : undefined].filter(Boolean).join(" "),
       };
-      const status = paused ? 2 : settings.nd_statusDisplayType === "track" ? 2
-         : settings.nd_statusDisplayType === "artist" ? 1 : 0;
       const app = settings.nd_clientId.trim() || "1470554657506984069";
-      const details = template(settings.nd_detailsString, fields) ?? template(settings.nd_nameString, fields);
-      const artist = template(settings.nd_stateString, fields);
+      const statusLine = settings.nd_statusDisplayType;
+      const song = template(settings.nd_detailsString, fields) ?? (statusLine === "track" ? text(track.title) : undefined);
+      const artist = template(settings.nd_stateString, fields) ?? (statusLine === "artist" ? text(track.artist) : undefined);
+      const details = song ?? template(settings.nd_nameString, fields);
+      const status = paused || (statusLine === "track" && song) ? 2 : statusLine === "artist" && artist ? 1 : 0;
       const cover = await artwork(track, base, username, params);
       return {
          app,

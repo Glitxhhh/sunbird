@@ -400,8 +400,16 @@ mod tests {
       let (pipe, mut server) = Pipe::pair().unwrap();
       pipe.set_nonblocking(true).unwrap();
       server.set_read_timeout(Some(TIMEOUT)).unwrap();
+      let activity = |display| {
+         json!({
+            "type": 2,
+            "details": "Fixture track",
+            "state": "Fixture artist",
+            "status_display_type": display,
+         })
+      };
       let peer = std::thread::spawn(move || {
-         for expected in [json!({"type": 2, "details": "Fixture track"}), Value::Null] {
+         for expected in [activity(1), activity(2), Value::Null] {
             let (opcode, packet) = fixture_frame(&mut server);
             assert_eq!(opcode, 1);
             let packet: Value = serde_json::from_slice(&packet).unwrap();
@@ -416,8 +424,10 @@ mod tests {
       });
 
       let mut client = Client { app: "123".to_owned(), pipe, nonce: 0 };
-      let activity = serde_json::from_value(json!({"type": 2, "details": "Fixture track"})).unwrap();
-      client.update(Some(&activity)).unwrap();
+      for display in [1, 2] {
+         let activity = serde_json::from_value(activity(display)).unwrap();
+         client.update(Some(&activity)).unwrap();
+      }
       client.update(None).unwrap();
       peer.join().unwrap();
    }
