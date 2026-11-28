@@ -600,6 +600,7 @@ fn check(
             }),
          );
          let json = desktop::message_json(image);
+         let prologues = desktop::Prologues::of(abi);
          report(
             "stream quality",
             desktop::stream_quality(image).and_then(|func| {

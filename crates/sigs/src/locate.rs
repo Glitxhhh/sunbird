@@ -644,6 +644,7 @@ pub const LOCATORS: &[Locator] = &[
       name:     "resolve font",
       families: DESKTOP,
       run:      |ix| resolve_font(ix).and_then(|func| hookable(ix, func.start)),
+   },
    #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
    Locator {
       name:     "forward follow",

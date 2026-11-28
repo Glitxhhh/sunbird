@@ -205,8 +205,6 @@ pub fn install(image: &Image<'static>) {
    let orig = match unsafe {
       image.hook_entry(
          found.build_fn,
-         BUILD_PROLOGUE,
-         BUILD_PROLOGUE_LEN,
          build_detour as *const () as usize,
       )
    } {

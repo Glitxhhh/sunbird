@@ -6,7 +6,7 @@ use std::sync::{
    atomic::{AtomicBool, Ordering},
 };
 
-use phoenix_hook::{image::Image, pattern::Pattern};
+use phoenix_hook::image::Image;
 use phoenix_sigs::index::Index;
 
 /// `Workspace` channel navigation helper: `fn(workspace, id_lo, id_hi, cx)`.
@@ -17,28 +17,16 @@ static HOLDERS: Mutex<usize> = Mutex::new(0);
 static ORIG_NAV: OnceLock<NavFn> = OnceLock::new();
 static ORIG_CLIPS: OnceLock<NavFn> = OnceLock::new();
 
-#[cfg(target_arch = "x86_64")]
-fn entry_prologue(image: &Image<'static>, func: usize) -> Result<(Pattern, usize), String> {
-   let pro = phoenix_sigs::desktop::entry_prologue(image, func)?;
-   Ok((pro.pattern, pro.len))
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn entry_prologue(_image: &Image<'static>, _func: usize) -> Result<(Pattern, usize), String> {
-   Ok((Pattern::new("00"), 0))
-}
-
 fn hook_nav(
    image: &Image<'static>,
    func: usize,
    slot: &OnceLock<NavFn>,
    detour: usize,
 ) -> Result<(), String> {
-   let (pattern, len) = entry_prologue(image, func)?;
    // SAFETY: runs from `prepare` before Discord's threads start; `detour`
    // matches the 4-word `extern "C"` ABI and preserves args when forwarding.
    let trampoline =
-      unsafe { image.hook_entry(func, pattern, len, detour) }.map_err(|err| err.to_string())?;
+      unsafe { image.hook_entry(func, detour) }.map_err(|err| err.to_string())?;
    // SAFETY: `trampoline` replays the displaced prologue and continues in `func`.
    let _ = slot.set(unsafe { std::mem::transmute::<usize, NavFn>(trampoline) });
    Ok(())

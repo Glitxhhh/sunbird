@@ -2262,13 +2262,14 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          choose_dialog(&ctx, &dialog_owner, &options)
       })?,
    )?;
-   let sheet_owner = plugin.to_owned();
+   let prompt_owner = plugin.to_owned();
    ui.set(
       "prompt",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>, options: Object<'js>| {
-         prompt_dialog(&ctx, &options)
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         prompt_dialog(&ctx, &prompt_owner, &options)
       })?,
    )?;
+   let sheet_owner = plugin.to_owned();
    ui.set(
       "showSheet",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
@@ -2303,6 +2304,7 @@ fn choose_dialog<'js>(
 /// null once the field closes without a submit.
 fn prompt_dialog<'js>(
    ctx: &Ctx<'js>,
+   plugin: &str,
    options: &Object<'js>,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
    let title = options
@@ -2311,7 +2313,7 @@ fn prompt_dialog<'js>(
    let initial = options
       .get::<_, Option<String>>("initial")?
       .unwrap_or_default();
-   in_background(ctx, move || {
+   in_background(ctx, plugin, move || {
       let (tx, rx) = std::sync::mpsc::channel::<String>();
       // The sender lives only in the modal, so closing it without a submit
       // drops it and ends the wait.

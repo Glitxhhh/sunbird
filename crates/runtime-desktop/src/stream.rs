@@ -93,6 +93,9 @@ fn install_theme_perk(image: &Image<'static>) {
    let Some(prologue) = desktop::Prologues::of(Abi::of(image)).perks else {
       return;
    };
+   if !prologue.at(image, perk.accessor) {
+      return;
+   }
    let _ = THEME_FIELD.set(perk.field);
    // SAFETY: runs before Discord's threads, and the detour matches the
    // accessor's ABI. The accessor calls on into the store, so its callers
@@ -100,8 +103,6 @@ fn install_theme_perk(image: &Image<'static>) {
    let trampoline = match unsafe {
       image.hook_entry(
          perk.accessor,
-         prologue.pattern,
-         prologue.len,
          perks as *const () as usize,
       )
    } {
@@ -211,13 +212,14 @@ unsafe extern "C" {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn hook_feature(image: &Image<'static>, func: usize, prologue: desktop::Prologue) -> bool {
+   if !prologue.at(image, func) {
+      return false;
+   }
    // SAFETY: runs before Discord's threads, and the detour keeps the leaf's
    // registers and arguments.
    let trampoline = match unsafe {
       image.hook_entry(
          func,
-         prologue.pattern,
-         prologue.len,
          phoenix_can_use as *const () as usize,
       )
    } {
@@ -249,13 +251,14 @@ fn install_quality(image: &Image<'static>) {
       log::info!("stream quality: no prologue for this ABI, tiers stay locked");
       return;
    };
+   if !prologue.at(image, func) {
+      return;
+   }
    // SAFETY: runs before Discord's threads, and the detour matches the check's
    // ABI.
    let trampoline = match unsafe {
       image.hook_entry(
          func,
-         prologue.pattern,
-         prologue.len,
          can_stream as *const () as usize,
       )
    } {

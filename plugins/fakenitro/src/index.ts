@@ -86,11 +86,6 @@ const settings = phoenix.settings.define({
     default: "{{NAME}}",
     visible: (s) => s.useHyperLinks,
   },
-  stickerSize: {
-    type: "select",
-    title: "Sticker size",
-    options: [{ value: "160" }, { value: "80" }, { value: "320" }, { value: "512" }],
-  },
   renderFakeEmojis: {
     type: "switch",
     title: "Render fake emojis",
@@ -373,24 +368,11 @@ phoenix.messages.onEmojiPick((id, ctx) => {
 // Lottie stickers have no image a link could show.
 const LOTTIE = 3;
 
-// A server's stickers work in that server without Nitro, and anywhere with it.
-const usableSticker = (sticker: CachedSticker, guild: string | undefined) =>
-  sticker.available && ((premiumType ?? 1) > 0 || sticker.guild === guild);
-
-// A link shows an animated PNG sticker's first frame only.
-const stickerLink = (sticker: CachedSticker) => {
-  const ext = sticker.format_type === 4 ? "gif" : "png";
-  const name = encodeURIComponent(sticker.name);
-  const url = `https://media.discordapp.net/stickers/${sticker.id}.${ext}?size=${settings.stickerSize}&name=${name}`;
-  if (!settings.useHyperLinks) return url;
-  return `[${settings.hyperLinkText.replaceAll("{{NAME}}", sticker.name)}](${url})`;
-};
-
 // Phoenix answers a press on a sticker it won't send with a Nitro ad.
 phoenix.messages.onStickerPick?.((id, ctx) => {
   const sticker = stickers.get(id);
   const channelId = ctx.channelId;
-  if (!sticker || !channelId || sticker.format_type === LOTTIE || usableSticker(sticker, guildOf(ctx))) return;
+  if (!sticker || !channelId || sticker.format_type === LOTTIE || stickerUsable(sticker, guildOf(ctx))) return;
   phoenix.discord
     .post(`/channels/${channelId}/messages`, { content: stickerLink(sticker) })
     .then((res) => {
@@ -417,7 +399,7 @@ const sendChannelId = (path: string) => {
 };
 
 const stickerUsable = (sticker: CachedSticker, guild: string | undefined) =>
-  (!settings.forceFake && (premiumType ?? 1) > 0) || (!!sticker.guild && sticker.guild === guild);
+  sticker.available && ((!settings.forceFake && (premiumType ?? 1) > 0) || sticker.guild === guild);
 
 const stickerLink = (sticker: CachedSticker) => {
   const size = settings.stickerSize;

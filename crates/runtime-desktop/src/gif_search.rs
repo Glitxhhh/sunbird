@@ -256,14 +256,17 @@ pub fn install(image: &Image<'static>) {
          return;
       },
    };
+   if image.read(found.accessor, GIF_RESULTS_PROLOGUE_LEN).is_none_or(|bytes| {
+      GIF_RESULTS_PROLOGUE.find_in(bytes).first() != Some(&0)
+   }) {
+      return;
+   }
    // SAFETY: from `prepare`, before the picker runs; the shim keeps the
    // accessor's `rcx -> (rax, rdx)` contract. The trampoline is never needed:
    // `original` reads the same fields.
    if let Err(err) = unsafe {
       image.hook_entry(
          found.accessor,
-         GIF_RESULTS_PROLOGUE,
-         GIF_RESULTS_PROLOGUE_LEN,
          accessor_shim as *const () as usize,
       )
    } {

@@ -28,7 +28,6 @@ use phoenix_hook::{
 };
 use phoenix_sigs::{
    desktop,
-   index::Index,
 };
 
 use crate::gpui::{
@@ -105,7 +104,7 @@ thread_local! {
 }
 
 /// Hooks the rail from [`crate::prepare`], before Discord's threads run.
-pub fn install(image: &Image<'static>, ix: &Index<'_>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if !gpui::locate(image, ix) {
       log::warn!("rail: no GPUI builders, no folder column");
       return;
@@ -151,9 +150,12 @@ pub fn install(image: &Image<'static>, ix: &Index<'_>) {
       .ok();
    let prologues = desktop::Prologues::of(Abi::of(image));
    let hook_with = |prologue: desktop::Prologue, func: usize, detour: usize| {
+      if !prologue.at(image, func) {
+         return Err("rail: prologue changed".to_owned());
+      }
       // SAFETY: runs before Discord's threads, and each detour has its
       // target's ABI.
-      unsafe { image.hook_entry(func, prologue.pattern, prologue.len, detour) }
+      unsafe { image.hook_entry(func, detour) }.map_err(|err| err.to_string())
    };
    let hook = |func: usize, detour: usize| hook_with(prologues.frame, func, detour);
    // Without a wider view the column is clipped away, so it goes first.
@@ -209,6 +211,9 @@ pub fn install(image: &Image<'static>, ix: &Index<'_>) {
 /// width through a GOT slot that the other layouts share, so the slot's getter
 /// adds the column only inside the panel's render.
 fn hook_panel(image: &Image<'static>, panel: desktop::UserPanel, frame: desktop::Prologue) {
+   if !frame.at(image, panel.render) {
+      return;
+   }
    let Some(original) = image.read_usize(panel.sidebar_slot) else {
       return;
    };
@@ -219,8 +224,6 @@ fn hook_panel(image: &Image<'static>, panel: desktop::UserPanel, frame: desktop:
    let trampoline = match unsafe {
       image.hook_entry(
          panel.render,
-         frame.pattern,
-         frame.len,
          render_panel as *const () as usize,
       )
    } {

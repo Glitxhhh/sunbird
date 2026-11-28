@@ -5326,8 +5326,6 @@ mod tests {
    }
 }
 
-}
-
 /// Phoenix's long-paste check, `bool f(text) = char_count(text) >= 4001`: past
 /// 4000 characters a paste becomes a `message.txt` upload and never reaches
 /// the message box.
@@ -5388,6 +5386,8 @@ pub fn message_limit(image: &Image<'_>) -> Found<MessageLimit> {
       nitro: at + 1,
       base:  at + 6,
    })
+}
+
 /// The GIF picker's results accessor: `(ptr, len)` of the favourites `Vec`
 /// on the Favourites tab and of the search `Vec` otherwise, which every part
 /// of the picker reads its tiles through.

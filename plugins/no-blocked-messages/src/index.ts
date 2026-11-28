@@ -206,7 +206,7 @@ interface HistoryMessage {
   author?: { id?: string };
 }
 
-const visible = (list: HistoryMessage[]) => list.filter((msg) => !shouldHide(authorId(msg)));
+const visible = (list: HistoryMessage[]) => list.filter((msg) => !hidden(msg as Phoenix.Message));
 
 /** Query parameters of an API path. QuickJS has no URLSearchParams. */
 const queryOf = (path: string) => {

@@ -52,7 +52,6 @@ mod spotify;
 mod staff;
 mod sticker;
 mod stream;
-mod theme_css;
 mod toolbar;
 
 use std::{
