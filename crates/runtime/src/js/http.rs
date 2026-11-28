@@ -113,6 +113,16 @@ pub fn start_fetch<'js>(
    url: String,
    init: Option<Object<'js>>,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
+   let redirect = init
+      .as_ref()
+      .map(|init| init.get::<_, Option<String>>("redirect"))
+      .transpose()?
+      .flatten();
+   let follow_redirects = match redirect.as_deref() {
+      None | Some("follow") => true,
+      Some("manual") => false,
+      _ => return Err(Exception::throw_type(ctx, "redirect must be follow or manual")),
+   };
    let Init {
       method,
       headers,
@@ -123,9 +133,20 @@ pub fn start_fetch<'js>(
       method,
       headers,
       body,
+      follow_redirects,
    };
    in_background(ctx, plugin, move || {
-      Settlement::Fetch(fetch::send(&request))
+      let response = fetch::send(&request).map_err(|err| {
+         if follow_redirects {
+            err
+         } else {
+            fetch::FetchError::Platform {
+               url: "fetch".to_owned(),
+               message: "request failed".to_owned(),
+            }
+         }
+      });
+      Settlement::Fetch(response)
    })
 }
 

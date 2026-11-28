@@ -1057,6 +1057,8 @@ declare namespace Phoenix {
     fetch(url: string, init?: FetchInit): Promise<FetchResponse>;
     /// Resolves after `ms` milliseconds, at most an hour. QuickJS has no `setTimeout`.
     sleep(ms: number): Promise<void>;
+    /// Publishes activities to the desktop client over Discord RPC. Requires presence.
+    readonly presence?: RichPresence;
     /// Discord's API through the app's own HTTP client, with the app's session headers. Paths are
     /// relative to the API base, like `/users/@me`. Rejects until the app has made a request of its
     /// own. Requests, `me`, `authorize` and interceptors need `discord`.
@@ -1149,10 +1151,30 @@ declare namespace Phoenix {
   /// - `discord` any `phoenix.discord` request or interceptor, made as the user.
   /// - `http` `fetch` to any host, and images and links Discord draws from any host.
   /// - `messages` `phoenix.messages`, which reads and rewrites message and composer text.
-  /// - `hooks` `bridge`, the raw view tree and `gateway.onSend`, plus everything above.
-  type Permission = "gateway" | "discord" | "http" | "messages" | "hooks";
+  /// - `presence` publish activities to Desktop Phoenix over local RPC.
+  /// - `hooks` `bridge`, the raw view tree and `gateway.onSend`, plus gateway, discord, http and messages.
+  type Permission = "gateway" | "discord" | "http" | "messages" | "presence" | "hooks";
 
   type Platform = "android" | "ios" | "windows" | "linux" | "macos";
+
+  interface RichPresence {
+    /// Keeps a separate session for this slot until cleared or the plugin unloads.
+    set(slot: string, applicationId: string, activity: RichActivity): Promise<void>;
+    clear(slot: string): Promise<void>;
+    /// Generates the salted MD5 token required by legacy Subsonic servers.
+    subsonicToken(password: string): { salt: string; token: string };
+  }
+
+  interface RichActivity {
+    type: 0 | 2 | 3 | 5;
+    details?: string;
+    state?: string;
+    /// Unix timestamps in seconds.
+    timestamps?: { start: number; end?: number };
+    assets?: { large_image?: string; large_text?: string; small_image?: string; small_text?: string };
+    buttons?: { label: string; url: string }[];
+    status_display_type?: 0 | 1 | 2;
+  }
 
   interface Bridge {
     /// Invokes a native Phoenix host module method by its `hh.jb` numeric IDs (see
@@ -1751,6 +1773,8 @@ declare namespace Phoenix {
   }
 
   interface FetchInit {
+    /// Desktop fetch only. Returns the 3xx response without following it.
+    redirect?: "follow" | "manual";
     method?: string;
     headers?: Record<string, string>;
     /// Anything but a string is sent as JSON.

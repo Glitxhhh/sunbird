@@ -8,7 +8,9 @@ version.workspace = true
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
 crc32fast          = { workspace = true }
 flub               = { workspace = true }
+getrandom          = "0.4"
 log                = { workspace = true }
+md5                = "0.8"
 phoenix-hook       = { workspace = true }
 phoenix-runtime    = { features = [ "sqlite" ], workspace = true }
 phoenix-sigs       = { workspace = true }
@@ -20,6 +22,7 @@ serde_json         = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = { workspace = true }
+socket2 = "0.6"
 
 [lints]
 workspace = true

@@ -65,7 +65,8 @@ impl Engine {
                response_object(&ctx, &response).map(|object| Ok(object.into_value()))
             },
             Settlement::Int(Ok(number)) => Ok(Ok(Value::new_int(ctx.clone(), number))),
-            Settlement::Int(Err(err)) => Ok(Err(err)),
+            Settlement::Int(Err(err)) | Settlement::Unit(Err(err)) => Ok(Err(err)),
+            Settlement::Unit(Ok(())) => Ok(Ok(Value::new_undefined(ctx.clone()))),
             Settlement::Text(Ok(text)) => {
                rquickjs::String::from_str(ctx.clone(), &text).map(|text| Ok(text.into_value()))
             },
@@ -106,6 +107,7 @@ pub enum Settlement {
    Discord(Result<fetch::Response, discord::DiscordError>),
    Text(Result<String, discord::DiscordError>),
    Int(Result<i32, String>),
+   Unit(Result<(), String>),
    Rows(Result<store::Rows, store::StoreError>),
    Json(Result<Option<String>, store::StoreError>),
    /// A command's `ok` value as JSON.
