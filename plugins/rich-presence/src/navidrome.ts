@@ -1,4 +1,4 @@
-import { finite, json, publicImage, query, server, template, text, timeline, type } from "./model";
+import { finite, json, publicImage, query, server, template, text, type } from "./model";
 import type { Activity, Caller, Update } from "./model";
 import type { Settings } from "./settings";
 
@@ -59,6 +59,7 @@ interface Clock {
    rate: number;
    minutesAgo: number;
    exact: boolean;
+   starting: boolean;
    lastPosition: number;
 }
 
@@ -118,10 +119,14 @@ export function navidrome(settings: Settings, fetch: Caller, presence: Phoenix.R
    function timestamps(track: Track, paused: boolean, now: number): Activity["timestamps"] | null {
       const duration = finite(track.duration) && track.duration > 0 ? track.duration * 1000 : undefined;
       const minutesAgo = finite(track.minutesAgo) ? track.minutesAgo : 0;
-      const exact = finite(track.positionMs);
+      const starting = track.state?.toLowerCase() === "starting";
+      const positionMs = finite(track.positionMs) ? track.positionMs : undefined;
+      // Navidrome holds starting at the first reported position until the player confirms playback.
+      const exact = !starting && positionMs !== undefined;
       const rate = finite(track.playbackRate) && track.playbackRate > 0 ? track.playbackRate : 1;
-      const reportedPosition = exact ? track.positionMs! : minutesAgo * 60000;
-      const sameTrack = clock?.id === track.id ? clock : undefined;
+      const reportedPosition = exact ? positionMs : Math.max(minutesAgo * 60000, positionMs ?? 0);
+      const sameTrack = clock?.id === track.id && (!starting || clock.starting || clock.pausedAt !== undefined)
+         ? clock : undefined;
       const priorPosition = sameTrack?.pausedAt === undefined
          ? (sameTrack ? (now - sameTrack.start) * sameTrack.rate : reportedPosition)
          : sameTrack.lastPosition;
@@ -133,15 +138,18 @@ export function navidrome(settings: Settings, fetch: Caller, presence: Phoenix.R
       const position = exact || !sameTrack || fallbackJump ? reportedPosition : priorPosition;
       const start = changed ? now - position / rate : sameTrack.start;
       const pausedAt = paused ? sameTrack?.pausedAt ?? now : undefined;
-      clock = { id: track.id, start, pausedAt, rate, minutesAgo, exact, lastPosition: position };
+      clock = { id: track.id, start, pausedAt, rate, minutesAgo, exact, starting, lastPosition: position };
       if (pausedAt !== undefined) {
          return settings.nd_hideOnPause ? null : { start: Math.floor(pausedAt / 1000) };
       }
       // Servers without playbackReport may keep returning a completed track.
       const elapsed = Math.max(0, (now - start) * rate);
       if (duration !== undefined && elapsed >= duration) return null;
-      const time = timeline(elapsed, duration, rate, now);
-      return time;
+      if (!finite(start)) return;
+      return {
+         start: Math.floor(start / 1000),
+         ...(duration === undefined ? {} : { end: Math.ceil((start + duration / rate) / 1000) }),
+      };
    }
 
    return async (): Promise<Update | null> => {
