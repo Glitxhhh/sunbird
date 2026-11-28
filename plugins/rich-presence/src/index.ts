@@ -69,7 +69,7 @@ function start(rpc: Phoenix.RichPresence) {
          configured: () => !!(settings.jf_serverUrl && settings.jf_apiKey && settings.jf_userId) },
       { key: "gr", title: "Gensokyo Radio", poll: () => gensokyoRadio(fetch), interval: () => settings.gr_refreshInterval,
          configured: () => true },
-      { key: "nd", title: "Navidrome", poll: navidrome(settings, fetch, rpc), interval: () => settings.nd_refreshInterval,
+      { key: "nd", title: "Navidrome", poll: navidrome(settings, fetch, rpc), interval: () => Number(settings.nd_refreshInterval),
          configured: () => !!(settings.nd_serverUrl && settings.nd_username && (settings.nd_apiKey || settings.nd_password)) },
       { key: "px", title: "Plex", poll: () => plex(settings, fetch), interval: () => 10,
          configured: () => !!(settings.px_serverUrl && settings.px_token && settings.px_username) },
@@ -77,8 +77,8 @@ function start(rpc: Phoenix.RichPresence) {
          configured: () => !!settings.sfm_username.trim() },
    ];
 
-   function seconds(value: number): number {
-      return Number.isFinite(value) ? Math.max(3, Math.min(300, value)) : 10;
+   function seconds(value: number, minimum: number): number {
+      return Number.isFinite(value) ? Math.max(minimum, Math.min(300, value)) : 10;
    }
 
    function enabled(provider: Provider): boolean {
@@ -99,6 +99,7 @@ function start(rpc: Phoenix.RichPresence) {
    async function poll(provider: Provider) {
       const { key } = provider;
       const state = statuses[key];
+      const startedAt = Date.now();
       state.running = true;
       const revision = state.revision;
       try {
@@ -139,7 +140,10 @@ function start(rpc: Phoenix.RichPresence) {
          }
          state.running = false;
          const backoff = state.errors ? Math.min(60, 5 * 2 ** state.errors) : 0;
-         state.next = state.revision === revision ? Date.now() + Math.max(seconds(provider.interval()), backoff) * 1000 : 0;
+         const minimum = key === "nd" ? 1 : 3;
+         state.next = state.revision === revision
+            ? Math.max(startedAt + seconds(provider.interval(), minimum) * 1000, Date.now() + backoff * 1000)
+            : 0;
       }
    }
 

@@ -8,6 +8,7 @@ interface Track {
    title?: string;
    artist?: string;
    album?: string;
+   albumId?: string;
    year?: number;
    suffix?: string;
    bitRate?: number;
@@ -36,6 +37,21 @@ interface LastFmResponse {
    track?: { album?: { image?: LastFmImage[] } };
 }
 
+interface AlbumInfo {
+   "subsonic-response"?: {
+      status: string;
+      albumInfo?: { smallImageUrl?: string; mediumImageUrl?: string; largeImageUrl?: string };
+   };
+}
+
+function signedCover(base: string, url: string | undefined): string | undefined {
+   if (!url) return;
+   const token = /^(?:https?:\/\/[\w.:[\]-]+)?(?:\/[\w.%-]+)*\/share\/img\/([\w-]+\.[\w-]+\.[\w-]+)(?:\?size=\d+)?$/.exec(url)?.[1];
+   if (!token || token.length > 512) return;
+   // Only the artwork token is portable. Reverse proxies can change the URL returned by getAlbumInfo2.
+   return `${base}/share/img/${token}?size=300`;
+}
+
 interface Clock {
    id: string;
    start: number;
@@ -49,34 +65,54 @@ interface Clock {
 export function navidrome(settings: Settings, fetch: Caller, presence: Phoenix.RichPresence) {
    let clock: Clock | undefined;
    let art: { key: string; url?: string; expires: number } | undefined;
+   let fetchingArt = false;
 
-   async function artwork(track: Track): Promise<string | undefined> {
+   function artwork(track: Track, base: string, username: string, params: string): string | undefined {
       if (settings.nd_albumArtMode === "public") {
          return publicImage(settings.nd_publicCoverUrl
             .replaceAll("{coverArt}", encodeURIComponent(track.coverArt ?? ""))
             .replaceAll("{id}", encodeURIComponent(track.id)));
       }
-      if (settings.nd_albumArtMode !== "lastfm" || !settings.nd_lastfmApiKey || !track.artist) return;
-      const key = JSON.stringify([track.artist, track.album ?? track.title]);
+      let key: string;
+      let lookup: () => Promise<string | undefined>;
+      if (settings.nd_albumArtMode === "instance" && track.albumId) {
+         const id = track.albumId;
+         key = JSON.stringify(["instance", base, username, id]);
+         lookup = async () => {
+            const data = await json<AlbumInfo>(fetch, `${base}/rest/getAlbumInfo2?${params}&id=${encodeURIComponent(id)}`);
+            const response = data["subsonic-response"];
+            if (response?.status !== "ok") return;
+            const info = response.albumInfo;
+            return [info?.smallImageUrl, info?.mediumImageUrl, info?.largeImageUrl]
+               .map(url => signedCover(base, url)).find(Boolean);
+         };
+      } else if (settings.nd_albumArtMode === "lastfm" && settings.nd_lastfmApiKey && track.artist) {
+         const artist = track.artist;
+         const apiKey = settings.nd_lastfmApiKey;
+         key = JSON.stringify(["lastfm", artist, track.album ?? track.title]);
+         const getArt = async (method: string, extra: Record<string, string>) => {
+            const queryString = query({ method, api_key: apiKey, artist, format: "json", ...extra });
+            const response = await json<LastFmResponse>(fetch, `https://ws.audioscrobbler.com/2.0/?${queryString}`);
+            const images = response.album?.image ?? response.track?.album?.image;
+            return images?.slice().reverse().map(image => publicImage(image["#text"])).find(Boolean);
+         };
+         lookup = async () => {
+            const albumArt = track.album ? await getArt("album.getinfo", { album: track.album }) : undefined;
+            return albumArt ?? (track.title ? await getArt("track.getinfo", { track: track.title }) : undefined);
+         };
+      } else {
+         return;
+      }
       const now = Date.now();
       if (art?.key === key && now < art.expires) return art.url;
-
-      const getArt = async (method: string, extra: Record<string, string>) => {
-         const params = query({ method, api_key: settings.nd_lastfmApiKey, artist: track.artist!, format: "json", ...extra });
-         const response = await json<LastFmResponse>(fetch, `https://ws.audioscrobbler.com/2.0/?${params}`);
-         const images = response.album?.image ?? response.track?.album?.image;
-         return images?.slice().reverse().map(image => publicImage(image["#text"])).find(Boolean);
-      };
-
-      let url: string | undefined;
-      try {
-         if (track.album) url = await getArt("album.getinfo", { album: track.album });
-         if (!url && track.title) url = await getArt("track.getinfo", { track: track.title });
-      } catch {
-         // A cover lookup must not interrupt track updates.
+      if (!fetchingArt) {
+         fetchingArt = true;
+         void lookup().catch(() => undefined).then(url => {
+            art = { key, url, expires: Date.now() + (url ? 3_600_000 : 60_000) };
+            fetchingArt = false;
+         });
       }
-      art = { key, url, expires: now + (url ? 300_000 : 60_000) };
-      return url;
+      return art?.key === key ? art.url : undefined;
    }
 
    function timestamps(track: Track, paused: boolean, now: number): Activity["timestamps"] | null {
@@ -146,7 +182,7 @@ export function navidrome(settings: Settings, fetch: Caller, presence: Phoenix.R
       const app = settings.nd_clientId.trim() || "1470554657506984069";
       const details = template(settings.nd_detailsString, fields) ?? template(settings.nd_nameString, fields);
       const artist = template(settings.nd_stateString, fields);
-      const cover = await artwork(track);
+      const cover = artwork(track, base, username, params);
       return {
          app,
          activity: {
