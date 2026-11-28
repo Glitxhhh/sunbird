@@ -61,6 +61,7 @@ interface Clock {
    exact: boolean;
    starting: boolean;
    lastPosition: number;
+   driftDirection: number;
 }
 
 interface Artwork {
@@ -178,15 +179,19 @@ export function navidrome(
       const priorPosition = sameTrack?.pausedAt === undefined
          ? (sameTrack ? (now - sameTrack.start) * sameTrack.rate : reportedPosition)
          : sameTrack.lastPosition;
-      const sought = exact && Math.abs(reportedPosition - priorPosition) > 2000;
+      const drift = exact ? (reportedPosition - priorPosition) / rate : 0;
+      const driftDirection = !paused && Math.abs(drift) > 500 ? Math.sign(drift) : 0;
+      // A single small correction can be request jitter. Sustained drift should not wait for a seek.
+      const resync = Math.abs(drift) > 2000 || (driftDirection !== 0 && driftDirection === sameTrack?.driftDirection);
       const fallbackJump = !exact && sameTrack &&
          (minutesAgo < sameTrack.minutesAgo || minutesAgo > sameTrack.minutesAgo + 1);
       const changed = !sameTrack || sameTrack.rate !== rate || sameTrack.exact !== exact ||
-         Boolean(sameTrack.pausedAt) !== paused || sought || fallbackJump;
+         Boolean(sameTrack.pausedAt) !== paused || resync || fallbackJump;
       const position = exact || !sameTrack || fallbackJump ? reportedPosition : priorPosition;
       const start = changed ? now - position / rate : sameTrack.start;
       const pausedAt = paused ? sameTrack?.pausedAt ?? now : undefined;
-      clock = { id: track.id, start, pausedAt, rate, minutesAgo, exact, starting, lastPosition: position };
+      clock = { id: track.id, start, pausedAt, rate, minutesAgo, exact, starting, lastPosition: position,
+         driftDirection: changed ? 0 : driftDirection };
       if (pausedAt !== undefined) {
          return settings.nd_hideOnPause ? null : { start: Math.floor(pausedAt / 1000) };
       }
@@ -194,10 +199,9 @@ export function navidrome(
       const elapsed = Math.max(0, (now - start) * rate);
       if (duration !== undefined && elapsed >= duration) return null;
       if (!finite(start)) return;
-      return {
-         start: Math.floor(start / 1000),
-         ...(duration === undefined ? {} : { end: Math.ceil((start + duration / rate) / 1000) }),
-      };
+      const startSeconds = Math.round(start / 1000);
+      const endSeconds = duration === undefined ? undefined : startSeconds + Math.max(1, Math.round(duration / rate / 1000));
+      return { start: startSeconds, end: endSeconds };
    }
 
    return async (): Promise<Update | null> => {
