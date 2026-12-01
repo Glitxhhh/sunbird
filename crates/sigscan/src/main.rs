@@ -348,29 +348,8 @@ fn check(
          report("notification gate", desktop::notification_gate(image).map(at));
          if abi == x86::Abi::SysV {
             report(
-               "wayland frame",
-               desktop::wayland_frame(image).map(|found| {
-                  format!(
-                     "{} (force_render +{:#x}, ping {})",
-                     at(found.frame),
-                     found.force_render,
-                     at(found.ping)
-                  )
-               }),
-            );
-            report(
                "va scaler lookup",
                desktop::va_scaler_lookup(image).map(|skip| at(skip.at)),
-            );
-            report(
-               "linux primary display",
-               desktop::linux_primary_display(image).map(|found| {
-                  format!(
-                     "{} (displays {})",
-                     at(found.primary_display),
-                     at(found.displays)
-                  )
-               }),
             );
          }
          let gpui = locate::gpui::gpui(ix);
@@ -392,6 +371,17 @@ fn check(
                .map(|l| format!("{:x?}", l.style))
                .map_err(|_| "needs the layouts".to_owned()),
          );
+         if abi == x86::Abi::Win64 {
+            report(
+               "hover style",
+               gpui.as_ref()
+                  .ok()
+                  .zip(layouts.as_ref().ok())
+                  .ok_or_else(|| "needs the GPUI builders and layouts".to_owned())
+                  .and_then(|(gpui, layout)| locate::gpui::hover_style(ix, gpui, layout))
+                  .map(|hover| format!("slot +{:#x}, initializer {}", hover.slot, at(hover.default))),
+            );
+         }
          report(
             "member row",
             desktop::member_row(image).map(|row| {
@@ -426,6 +416,14 @@ fn check(
          );
          report("asset loader", desktop::asset_load(image).map(at));
          report(
+            "img builders",
+            layouts
+               .as_ref()
+               .map_err(|_| "needs the layouts".to_owned())
+               .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
+               .map(|img| format!("{img:x?}")),
+         );
+         report(
             "icon names",
             desktop::icon_names(image).map(|names| format!("{} names", names.len())),
          );
@@ -456,14 +454,12 @@ fn check(
                })
                .map(|m| {
                   format!(
-                     "overlay={}, push={}, new={}, into_any={}, div_id={}, val=+{:#x}, \
-                      mouse_down=+{:#x}, listener_push={}, is_hovered={}, propagate=+{:#x} {:x?}",
+                     "overlay={}, push={}, new={}, into_any={}, div_id={}, mouse_down=+{:#x}, listener_push={}, is_hovered={}, propagate=+{:#x} {:x?}",
                      at(m.overlay_render),
                      at(m.vec_push_any),
                      at(m.modal_new),
                      at(m.modal_into_any),
                      at(m.div_id),
-                     m.window_validation_offset,
                      m.dismiss.mouse_down_listeners,
                      at(m.dismiss.listener_push),
                      at(m.dismiss.hitbox_is_hovered),
@@ -488,63 +484,85 @@ fn check(
             }),
          );
          report("composer gift", desktop::composer_gift(image).map(at));
-         let json = desktop::message_json(image);
-         report(
-            "message json",
-            json
-               .as_ref()
-               .map(|found| {
-                  format!(
-                     "to_value {}, drop {}",
-                     at(found.to_value),
-                     at(found.drop_value)
-                  )
-               })
-               .map_err(Clone::clone),
-         );
+         let header = row
+            .as_ref()
+            .map_err(|_| "needs the message row".to_owned())
+            .and_then(|row| locate::message::message_body(ix, row.func))
+            .and_then(|body| desktop::message_header(image, body.func));
          report(
             "message header",
-            row.as_ref()
-               .map_err(|_| "needs the message row".to_owned())
-               .and_then(|row| locate::message::message_body(ix, row.func))
-               .and_then(|body| desktop::message_header(image, body.func))
-               .map(|header| {
-                  let sites = header
-                     .sites
-                     .iter()
-                     .map(|site| format!("{} [{}+{:#x}]", at(site.site), header.frame, site.slot))
-                     .collect::<Vec<_>>()
-                     .join(", ");
+            header.as_ref().map_err(Clone::clone).map(|header| {
+               let sites = header
+                  .sites
+                  .iter()
+                  .map(|site| format!("{} [{}+{:#x}]", at(site.site), header.frame, site.slot))
+                  .collect::<Vec<_>>()
+                  .join(", ");
+               format!(
+                  "name calls {sites}; child_node {}, svg_new {}, push_svg {}, leaf {:#x} (color \
+                   +{:#x})",
+                  at(header.child_node),
+                  at(header.svg.new),
+                  at(header.svg.push),
+                  header.svg.size,
+                  header.svg.color
+               )
+            }),
+         );
+         report(
+            "header text",
+            header
+               .as_ref()
+               .map_err(|_| "needs the message header".to_owned())
+               .and_then(|header| desktop::node_text(image, header))
+               .map(|text| {
                   format!(
-                     "name calls {sites}; child_node {}, svg_new {}, push_svg {}, leaf {:#x} \
-                      (color +{:#x})",
-                     at(header.child_node),
-                     at(header.svg.new),
-                     at(header.svg.push),
-                     header.svg.size,
-                     header.svg.color
+                     "node_new {}, text_color {}, push_text {}",
+                     at(text.new),
+                     at(text.color),
+                     at(text.push)
+                  )
+               }),
+         );
+         report(
+            "header name style",
+            header
+               .as_ref()
+               .map_err(|_| "needs the message header".to_owned())
+               .and_then(|header| desktop::name_style(image, header))
+               .map(|style| {
+                  format!(
+                     "typography {} style {:#x}, scale {}, line_height {} {}px",
+                     at(style.typography),
+                     style.style,
+                     at(style.scale),
+                     at(style.line_height),
+                     style.height
                   )
                }),
          );
       },
       // Desktop Phoenix built for arm64, on macOS or Linux.
       Machine::Aarch64 if !image.find_bytes(DESKTOP_GATE).is_empty() => {
-         report(
-            "malloc re-exec",
-            image
-               .find_bytes(phoenix_sigs::MACOS_REEXEC.as_bytes())
-               .first()
-               .map(|&found| at(found))
-               .ok_or_else(|| "the loader waits for a re-exec this build never does".to_owned()),
-         );
-         report(
-            "malloc settings",
-            image
-               .find_bytes(phoenix_sigs::MACOS_MALLOC.as_bytes())
-               .first()
-               .map(|&found| at(found))
-               .ok_or_else(|| "the loader can't tell a launch that never re-execs".to_owned()),
-         );
+         // macOS re-execs itself with its malloc settings; Linux doesn't.
+         if macho {
+            report(
+               "malloc re-exec",
+               image
+                  .find_bytes(phoenix_sigs::MACOS_REEXEC.as_bytes())
+                  .first()
+                  .map(|&found| at(found))
+                  .ok_or_else(|| "the loader waits for a re-exec this build never does".to_owned()),
+            );
+            report(
+               "malloc settings",
+               image
+                  .find_bytes(phoenix_sigs::MACOS_MALLOC.as_bytes())
+                  .first()
+                  .map(|&found| at(found))
+                  .ok_or_else(|| "the loader can't tell a launch that never re-execs".to_owned()),
+            );
+         }
          let http = phoenix_sigs::macos::http_transport(image);
          report(
             "http transport",
@@ -639,7 +657,7 @@ fn check(
                format!(
                   "{} (loc {}) {:x?}",
                   at(sf.into_any),
-                  at(sf.caller_loc),
+                  sf.caller_loc.map_or_else(|| "none".to_owned(), at),
                   sf.layout
                )
             }),
@@ -684,6 +702,14 @@ fn check(
             phoenix_sigs::macos::asset_load(image).map(at),
          );
          report(
+            "img builders",
+            gpui_layout
+               .as_ref()
+               .map_err(|_| "needs gpui layouts".to_owned())
+               .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
+               .map(|img| format!("{img:x?}")),
+         );
+         report(
             "mouse down",
             gpui_layout
                .as_ref()
@@ -707,20 +733,31 @@ fn check(
             "message json",
             phoenix_sigs::macos::message_writer(image).map(|found| format!("{found:x?}")),
          );
-         report(
-            "access enforced",
-            phoenix_sigs::macos::access_read(image)
-               .and_then(|read| phoenix_sigs::macos::access_enforced(image, read))
-               .map(at),
-         );
-         report(
-            "pages under frame",
-            phoenix_sigs::macos::pages_under_frame(image).map(at),
-         );
-         report(
-            "relaunch script",
-            phoenix_sigs::macos::relaunch_script(image).map(at),
-         );
+         if macho {
+            report(
+               "access enforced",
+               phoenix_sigs::macos::access_read(image)
+                  .and_then(|read| phoenix_sigs::macos::access_enforced(image, read))
+                  .map(at),
+            );
+            report(
+               "pages under frame",
+               phoenix_sigs::macos::pages_under_frame(image).map(at),
+            );
+            report(
+               "relaunch script",
+               phoenix_sigs::macos::relaunch_script(image).map(at),
+            );
+         } else {
+            report(
+               "access enforced",
+               phoenix_sigs::locate::elf_access_enforced(ix).map(|func| at(func.start)),
+            );
+            report(
+               "va scaler",
+               phoenix_sigs::macos::va_scaler_lookup(image).map(|skip| at(skip.at)),
+            );
+         }
       },
       Machine::Aarch64 if macho => {
          report(
@@ -748,6 +785,16 @@ fn check(
          );
       },
       Machine::Aarch64 | Machine::Arm => {},
+   }
+   if family == Family::Desktop && !macho && image.pdata.is_none() {
+      report(
+         "wayland frame",
+         locate::wayland_frame(ix).map(|found| format!("{found:x?}")),
+      );
+      report(
+         "primary display",
+         locate::linux_primary_display(ix).map(|found| format!("{found:x?}")),
+      );
    }
    for locator in LOCATORS
       .iter()

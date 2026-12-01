@@ -70,13 +70,18 @@ pub fn tooltip(ix: &Index<'_>) -> Found<Tooltip> {
    let site = one("the tooltip render's call to its line", &sites)?;
    let this = ix.isa.slot_arg(0).ok_or("no register for self")?;
    let guild_arg = ix.isa.slot_arg(1).ok_or("no register for the server id")?;
+   // arm64 builds open the render with outlined stubs saving registers,
+   // which are no calls that clobber `self`. Stub steps keep their own
+   // addresses, so the steps end at the call rather than at its address.
+   let steps = render.flat_steps();
+   let call = steps
+      .iter()
+      .position(|step| step.at == site && step.op == Op::Call(line))
+      .ok_or("the tooltip render's call to its line is not in its steps")?;
    // The last load into the id's register before the call, from `self`. A
    // call or another write in between drops it.
    let mut guild = None;
-   flow::follow(ix.isa, &render.steps(), this, |step, holds| {
-      if step.at >= site {
-         return;
-      }
+   flow::follow(ix.isa, &steps[..call], this, |step, holds| {
       match step.op {
          Op::Load {
             reg,

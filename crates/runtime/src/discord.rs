@@ -140,11 +140,14 @@ struct RequestHook {
    plugin:      String,
    filter:      RequestFilter,
    permissions: Arc<Permissions>,
+   /// `DiscordWrite` for request hooks, which can change what goes out, and
+   /// `DiscordRead` for response hooks.
+   needs:       Permission,
 }
 
 impl RequestHook {
    fn matches(&self, method: &str, path: &str) -> bool {
-      self.filter.matches(method, path) && self.permissions.allows(Permission::Discord)
+      self.filter.matches(method, path) && self.permissions.allows(self.needs)
    }
 }
 
@@ -224,6 +227,12 @@ fn record_session(url: &str, headers: &[(String, String)]) {
       base: base.to_owned(),
       headers,
    });
+}
+
+/// Whether one of Discord's own API requests has carried a session yet.
+#[must_use]
+pub fn signed_in() -> bool {
+   SESSION.lock().unwrap_or_else(PoisonError::into_inner).is_some()
 }
 
 /// Keeps the session of one of Discord's own API requests and runs matching
@@ -439,6 +448,7 @@ pub fn add_request_hook(
       plugin,
       filter,
       permissions,
+      needs: Permission::DiscordWrite,
    });
    REQUEST_HOOK_COUNT.store(hooks.len(), Ordering::Relaxed);
 }
@@ -460,6 +470,7 @@ pub fn add_response_hook(
    plugin: String,
    filter: RequestFilter,
    permissions: Arc<Permissions>,
+   needs: Permission,
 ) {
    let mut hooks = RESPONSE_HOOKS
       .lock()
@@ -469,6 +480,7 @@ pub fn add_response_hook(
       plugin,
       filter,
       permissions,
+      needs,
    });
    RESPONSE_HOOK_COUNT.store(hooks.len(), Ordering::Relaxed);
 }

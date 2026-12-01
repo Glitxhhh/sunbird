@@ -11,6 +11,7 @@ use crate::{
       Op,
       Reg,
       Step,
+      flow,
    },
 };
 
@@ -54,7 +55,9 @@ pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
 
    let (mut row, mut message) = (None, None);
    for helper in helpers.iter() {
-      let steps = helper.steps();
+      // Flattened: arm64 ELF builds form the field address inside outlined
+      // stubs.
+      let steps = helper.flat_steps();
       let id = formatted(ix, &steps, &templates)
          .ok_or_else(|| format!("message-content helper {helper:?} formats no field"))?;
       match (rc_deref(ix, &steps), row) {
@@ -120,10 +123,11 @@ fn formatted(ix: &Index<'_>, steps: &[Step], templates: &[usize]) -> Option<usiz
 }
 
 /// `(rc, value)` from a head that loads `row.rc` and takes `value` past the
-/// pointer within three instructions.
+/// pointer within six instructions (arm64 ELF builds put an outlined stub's
+/// register moves in between).
 fn rc_deref(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize)> {
    const HEAD: usize = 64;
-   const NEXT: usize = 3;
+   const NEXT: usize = 6;
    let frame = frame(ix, steps);
    let head = &steps[..steps.len().min(HEAD)];
    head.iter().enumerate().find_map(|(at, step)| {
@@ -139,16 +143,30 @@ fn rc_deref(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize)> {
       if frame.contains(&base) || !FIELD.contains(&rc) {
          return None;
       }
-      let value = head[at + 1..head.len().min(at + 1 + NEXT)]
+      // macOS inlines a thunk that loads `[[x0] + rc]`, a field of another
+      // object than the row.
+      let chased = head[..at]
          .iter()
-         .find_map(|next| {
-            match next.op {
-               Op::Offset { base, offset, .. } if base == reg && (1..0x40).contains(&offset) => {
-                  Some(offset)
-               },
-               _ => None,
-            }
-         })?;
+         .rev()
+         .find(|prev| prev.writes & (1 << base) != 0)
+         .is_some_and(|prev| matches!(prev.op, Op::Load { .. }));
+      if chased {
+         return None;
+      }
+      // Up to the first step that writes `reg` or calls out.
+      let mut value = None;
+      for next in &head[at + 1..head.len().min(at + 1 + NEXT)] {
+         match next.op {
+            Op::Offset { base, offset, .. } if base == reg && (1..0x40).contains(&offset) => {
+               value = Some(offset);
+               break;
+            },
+            Op::Call(_) | Op::Jump(_) | Op::Ret => break,
+            _ if next.writes & (1 << reg) != 0 => break,
+            _ => {},
+         }
+      }
+      let value = value?;
       Some((usize::try_from(rc).ok()?, usize::try_from(value).ok()?))
    })
 }
@@ -159,26 +177,17 @@ fn rc_deref(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize)> {
 pub struct MessageBody {
    pub func:       usize,
    pub message_id: usize,
-   pub colors:     BodyColors,
-}
-
-/// Where the body builder reads its text colors from the config.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum BodyColors {
    /// `&config.row_colors`, a block of `u32` colors.
-   Block(usize),
-   /// Each color's offset, picked as immediates three at a time by the
-   /// message's state.
-   Picks(Vec<usize>),
+   pub row_colors: usize,
 }
 
 /// The function `render_row` calls that loads the `message-edited-` template.
 ///
-/// Its head loads the id off the first argument, then either takes the
-/// colors' address off the second or picks color offsets as runs of three
-/// immediates.
+/// Its head loads the id off the first argument, and the colors' address is
+/// taken off the second, or a copy of it reloaded from the stack.
 pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    const HEAD: usize = 0x60;
+   const BLOCK: usize = 0x100;
    const COLORS: Range<u64> = 0x100..0x400;
    let (message, config) = (
       ix.isa.arg(0).ok_or("no first argument register")?,
@@ -213,43 +222,169 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       })
       .ok_or("message body id load not found")?;
 
-   let mut picks = head
-      .windows(3)
-      .filter_map(|run| {
-         let values = run
-            .iter()
-            .map(|step| {
-               match step.op {
-                  Op::Imm { value, .. } if COLORS.contains(&value) => usize::try_from(value).ok(),
-                  _ => None,
-               }
-            })
-            .collect::<Option<Vec<_>>>()?;
-         Some(values)
-      })
-      .flatten()
-      .collect::<Vec<_>>();
-   picks.sort_unstable();
-   picks.dedup();
-   let block = head.iter().find_map(|step| {
-      match step.op {
-         Op::Offset { base, offset, .. } if base == config => {
-            u64::try_from(offset)
+   let flat = func.flat_steps();
+   let mut row_colors = None;
+   flow::follow(
+      ix.isa,
+      &flat[..flat.len().min(BLOCK)],
+      config,
+      |step, holds| {
+         if let Op::Offset { base, offset, .. } = step.op
+            && row_colors.is_none()
+            && holds(base)
+         {
+            row_colors = u64::try_from(offset)
                .ok()
                .filter(|offset| COLORS.contains(offset))
-               .and_then(|offset| usize::try_from(offset).ok())
-         },
-         _ => None,
-      }
-   });
-   let colors = match (picks.len(), block) {
-      (6.., _) => BodyColors::Picks(picks),
-      (_, Some(block)) => BodyColors::Block(block),
-      _ => return Err(format!("message body colors don't decode: {picks:x?}")),
-   };
+               .and_then(|offset| usize::try_from(offset).ok());
+         }
+      },
+   );
    Ok(MessageBody {
       func: func.start,
       message_id,
-      colors,
+      row_colors: row_colors.ok_or("message body colors not found")?,
    })
+}
+
+/// `serde_json::to_value::<Message>`, which Phoenix runs to store a message,
+/// and `drop_in_place::<serde_json::Value>`, which frees what it returns.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MessageJson {
+   /// `fn(out: *mut Result<Value, Error>, message: *const Message)`.
+   pub to_value:   usize,
+   /// `fn(value: *mut Value)`.
+   pub drop_value: usize,
+}
+
+/// Locates [`MessageJson`].
+///
+/// `to_value` is the one function loading `"mention_everyone"` whose first string is
+/// the struct name `Message` and whose next are the fields `id`, `channel_id`
+/// and `guild_id`, with a `type` key and no `kind` (another `Message` model's).
+pub fn message_json(ix: &Index<'_>) -> Found<MessageJson> {
+   let to_value = ix
+      .literal(b"mention_everyone")
+      .filter(|func| {
+         // An arm64 `adrp` is the page of the `add` after it: only the pair's
+         // address counts.
+         let strings = func
+            .flat_steps()
+            .windows(2)
+            .filter_map(|pair| {
+               match (pair[0].op, pair[1].op) {
+                  (Op::Addr { reg, .. }, Op::Addr { reg: next, .. }) if next == reg => None,
+                  (Op::Addr { target, .. }, _) => ix.image.read(target, 16),
+                  _ => None,
+               }
+            })
+            .collect::<Vec<&[u8]>>();
+         let [first, id, channel, guild, ..] = strings.as_slice() else {
+            return false;
+         };
+         first.starts_with(b"Message")
+            && id.starts_with(b"id")
+            && channel.starts_with(b"channel_id")
+            && guild.starts_with(b"guild_id")
+            && strings.iter().any(|s| s.starts_with(b"type"))
+            && !strings.iter().any(|s| s.starts_with(b"kind"))
+      })
+      .one("Message to_value")?;
+   Ok(MessageJson {
+      to_value:   to_value.start,
+      drop_value: value_drop(ix, &to_value)?,
+   })
+}
+
+/// `drop_in_place::<serde_json::Value>`, which the field serializers
+/// `to_value` calls run on the value a map insert replaces, and its callers on
+/// what it returns.
+///
+/// It loads the tag word from its argument, decodes the niche (`word ^ 1 <<
+/// 63` when negative, `5` for an object otherwise), compares it with only `3`
+/// and `4` (`String` and `Array`), and frees an object's index table of 8-byte
+/// slots aligned to 16. ELF builds fold no identical functions, so every match
+/// must be a copy of the same code.
+fn value_drop(ix: &Index<'_>, to_value: &Func<'_>) -> Found<usize> {
+   const NICHE: u64 = 1 << 63;
+   const OBJECT: u64 = 5;
+   const LONGEST: usize = 0x200;
+   let (Some(value), Some(slot), Some(align)) = (ix.isa.arg(0), ix.isa.arg(2), ix.isa.arg(3))
+   else {
+      return Err("no argument registers".to_owned());
+   };
+   let calls_of = |func: usize| ix.function(func).map_or_default(|func| func.calls());
+   let serializers = to_value.calls();
+   let mut near = serializers.iter().copied().flat_map(calls_of).collect::<Vec<usize>>();
+   near.extend(serializers);
+   near.extend(to_value.callers().iter().flat_map(Func::calls));
+   near.sort_unstable();
+   near.dedup();
+
+   let is_drop = |func: &Func<'_>| {
+      let steps = func.steps();
+      let mut tag = false;
+      flow::follow(ix.isa, &steps, value, |step, holds| {
+         tag |= matches!(step.op, Op::Load { base, offset: 0, size: 8, .. } if holds(base));
+      });
+      let imm = |want: u64| {
+         steps
+            .iter()
+            .any(|step| matches!(step.op, Op::Imm { value, .. } if value == want))
+      };
+      // `Option<Value>`'s drop glue tests its own niche (`-1`) first.
+      let mut cmps = steps
+         .iter()
+         .filter_map(|step| {
+            match step.op {
+               Op::Cmp { value, .. } => Some(value),
+               _ => None,
+            }
+         })
+         .collect::<Vec<u64>>();
+      cmps.sort_unstable();
+      cmps.dedup();
+      let mut table = false;
+      flow::walk(ix.isa, &steps, |_, step, regs| {
+         table |= flow::calls(step)
+            && regs[usize::from(slot)] == flow::Val::Imm(8)
+            && regs[usize::from(align)] == flow::Val::Imm(16);
+      });
+      tag && imm(NICHE) && imm(OBJECT) && cmps == [3, 4] && table
+   };
+   let drops = near
+      .into_iter()
+      .filter_map(|start| ix.function(start).filter(|func| func.start == start))
+      .filter(|func| func.size() <= LONGEST && is_drop(func))
+      .collect::<Vec<Func<'_>>>();
+   let (first, rest) = drops
+      .split_first()
+      .ok_or_else(|| format!("serde_json::Value drop glue not found near {to_value:?}"))?;
+   if let Some(other) = rest.iter().find(|other| shape(other) != shape(first)) {
+      return Err(format!(
+         "serde_json::Value drop glue is ambiguous ({first:?}, {other:?})"
+      ));
+   }
+   Ok(first.start)
+}
+
+/// `func`'s instructions with branches inside it relative to its start and
+/// calls out of it masked, equal for two copies of the same code. Windows
+/// keeps copies apart that tail-call different but identical `String` drops.
+fn shape(func: &Func<'_>) -> Vec<(u8, Op)> {
+   let local = func.start..func.end;
+   func
+      .steps()
+      .iter()
+      .map(|step| {
+         let op = match step.op {
+            Op::Branch(target) | Op::Jump(target) if local.contains(&target) => {
+               Op::Branch(target - func.start)
+            },
+            Op::Call(_) | Op::Jump(_) => Op::Call(0),
+            op => op,
+         };
+         (step.len, op)
+      })
+      .collect()
 }

@@ -8,33 +8,17 @@
 
 use std::ffi::c_void;
 
-#[cfg(any(
-   target_arch = "x86_64",
-   target_os = "macos",
-   all(target_os = "linux", target_arch = "aarch64")
-))]
+#[cfg(desktop_locators)]
 pub mod desktop;
 #[cfg(feature = "file")] pub mod file;
-#[cfg(any(
-   target_arch = "x86_64",
-   target_os = "macos",
-   all(target_os = "linux", target_arch = "aarch64")
-))]
+#[cfg(desktop_locators)]
 pub mod gateway_send;
-#[cfg(any(
-   target_arch = "x86_64",
-   target_os = "macos",
-   all(target_os = "linux", target_arch = "aarch64")
-))]
+#[cfg(desktop_locators)]
 pub mod http;
 pub mod index;
 pub mod ios;
 pub mod locate;
-#[cfg(any(
-   target_arch = "x86_64",
-   target_os = "macos",
-   all(target_os = "linux", target_arch = "aarch64")
-))]
+#[cfg(desktop_locators)]
 pub mod macos;
 pub mod registry;
 
@@ -96,7 +80,11 @@ pub const MACOS_MALLOC: &str = "MallocNanoZone";
 
 /// Name of the plugin bundle the patcher stores next to the loader in the APK's
 /// native library directory, a JSON object of plugin name to source.
+///
+/// Wasm plugins sit under their name plus [`WASM_SUFFIX`], as base64.
 pub const PLUGIN_BUNDLE: &str = "libplm.plugins.so";
+
+pub const WASM_SUFFIX: &str = ".wasm";
 
 /// Offset of the handler pointer in a gateway registry entry `{name ptr, name
 /// len, handler}`.

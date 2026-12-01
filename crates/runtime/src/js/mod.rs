@@ -5,6 +5,7 @@ mod intercept;
 mod lockdown;
 pub mod messages;
 mod settings;
+mod source_error;
 mod storage;
 
 use std::{
@@ -60,11 +61,14 @@ use rquickjs::{
    },
 };
 
+pub use crate::js::source_error::{
+   At,
+   SourceError,
+};
 use crate::{
    Chosen,
    Error,
    Header,
-   Plugin,
    PluginInfo,
    PluginState,
    STATE,
@@ -484,11 +488,10 @@ impl Engine {
       })
    }
 
-   /// Evaluates `name` with a fresh `phoenix` object, recording any error.
-   fn eval(&mut self, name: &str) {
-      let Some(loaded) = self.plugins.get(name) else {
-         return;
-      };
+   /// Evaluates `name` with a fresh `phoenix` object, recording any error,
+   /// which it also returns.
+   fn eval(&mut self, name: &str) -> Option<SourceError> {
+      let loaded = self.plugins.get(name)?;
       let source = loaded.source.as_str();
       let outcome = (name != CONSOLE)
          .then_some(source)
@@ -503,6 +506,7 @@ impl Engine {
                .parse::<Permissions>()
                .map_err(|err| Error::Js(err.to_string()))
          })
+         .map_err(|err| SourceError::nowhere(err.to_string()))
          .and_then(|permissions| {
             let permissions = Arc::new(permissions);
             self.with(|ctx| {
@@ -510,20 +514,22 @@ impl Engine {
                   let phoenix = api(&ctx, name, &permissions)?;
                   compile(&ctx, source)?.call((phoenix,))
                };
-               run().catch(&ctx).map_err(js_error)
+               run()
+                  .catch(&ctx)
+                  .map_err(|err| SourceError::caught(&err, source))
             })
          });
-      let Some(loaded) = self.plugins.get_mut(name) else {
-         return;
-      };
+      let loaded = self.plugins.get_mut(name)?;
       match outcome {
          Ok(()) => {
             log::info!("loaded plugin {name}");
             loaded.state = PluginState::On;
+            None
          },
          Err(err) => {
             log::error!("plugin {name} failed to load: {err}");
             loaded.state = PluginState::Failed(err.to_string());
+            Some(err)
          },
       }
    }
@@ -577,7 +583,7 @@ impl Engine {
          for (event, list) in hooks.iter_mut() {
             list.retain(|hook| hook.plugin != name);
             if list.is_empty() {
-               gateway::uninstall(*event);
+               gateway::uninstall(*event, gateway::Owner::Js);
             }
          }
          hooks.retain(|_, list| !list.is_empty());
@@ -606,7 +612,7 @@ impl Engine {
    /// New code that throws while starting is dropped and its error returned.
    /// The version that ran before runs again, and a new plugin is not added.
    /// Over a version that already failed, the new code stays.
-   pub fn install(&mut self, name: &str, source: String) -> Result<(), String> {
+   pub fn install(&mut self, name: &str, source: String) -> Result<(), SourceError> {
       let previous = self.plugins.get(name).cloned();
       let enabled = if let Some(loaded) = self.plugins.get_mut(name) {
          loaded.install(source);
@@ -621,13 +627,7 @@ impl Engine {
          return Ok(());
       }
       self.unload(name);
-      self.eval(name);
-      let Some(error) = self
-         .plugins
-         .get(name)
-         .and_then(|loaded| loaded.state.error())
-         .map(str::to_owned)
-      else {
+      let Some(error) = self.eval(name) else {
          return Ok(());
       };
       match previous {
@@ -677,6 +677,13 @@ impl Engine {
       outcome
    }
 
+   /// Unloads `name` for its wasm build, which keeps its settings and replaces
+   /// a bundled copy too.
+   pub fn hand_over(&mut self, name: &str) {
+      self.unload(name);
+      self.plugins.remove(name);
+   }
+
    pub fn reload(&mut self, name: &str) {
       if self
          .plugins
@@ -699,23 +706,37 @@ impl Engine {
             disabled.insert(name.clone());
          }
       }
+      let wasm = crate::wasm::host().map(|host| {
+         let (on, off) = host.toggled();
+         enabled.extend(on);
+         disabled.extend(off);
+         host.chosen()
+      });
       let remote_shell = crate::remote_shell_enabled();
       let json = self.with(|ctx| {
          let registry = ctx.userdata::<Registry<'_>>();
          let chosen = registry.as_ref().map(|registry| registry.chosen.borrow());
          let empty = BTreeMap::new();
+         let js = chosen.as_deref().unwrap_or(&empty);
+         let settings = match wasm {
+            Some(wasm) if !wasm.is_empty() => {
+               let mut merged = js.clone();
+               merged.extend(wasm);
+               Cow::Owned(merged)
+            },
+            _ => Cow::Borrowed(js),
+         };
          serde_json::to_vec(&Choices {
             disabled,
             enabled,
-            settings: Cow::Borrowed(chosen.as_deref().unwrap_or(&empty)),
+            settings,
             staff: crate::staff_enabled(),
             remote_shell,
          })
       });
       let path = state().choices_path();
       let write = || -> std::io::Result<()> {
-         fs::create_dir_all(path.parent().expect("the choices path has a parent"))?;
-         fs::write(&path, json?)
+         crate::atomic_file::write_if_changed(&path, &json?)
       };
       if let Err(err) = write() {
          log::error!("{}: {err}", path.display());
@@ -960,7 +981,7 @@ fn api<'js>(
                   ),
                ));
             }
-            start_fetch(&ctx, &owner, url, init.0)
+            start_fetch(&ctx, &owner, Arc::clone(&granted), url, init.0)
          },
       )?,
    )?;
@@ -1044,7 +1065,10 @@ fn installed(dir: &std::path::Path) -> Result<Vec<(String, String)>, Error> {
    clippy::significant_drop_tightening,
    reason = "plugins load under one engine lock so no gateway event sees a half-loaded set"
 )]
-pub fn load_plugins(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<String>, Error> {
+pub fn load_plugins(
+   state: &'static State,
+   bundled: Vec<(String, String)>,
+) -> Result<Vec<String>, Error> {
    let choices_path = state.choices_path();
    let choices = match fs::read(&choices_path) {
       Ok(bytes) => {
@@ -1064,9 +1088,7 @@ pub fn load_plugins(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<S
 
    let mut plugins = bundled
       .into_iter()
-      .map(|plugin| {
-         (plugin.name, Loaded::new(plugin.source, Origin::Bundled))
-      })
+      .map(|(name, source)| (name, Loaded::new(source, Origin::Bundled)))
       .collect::<BTreeMap<String, Loaded>>();
    for (name, source) in installed(&state.plugins_dir())? {
       match plugins.get_mut(&name) {
@@ -1076,6 +1098,14 @@ pub fn load_plugins(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<S
          },
       }
    }
+   let dir = state.plugins_dir();
+   plugins.retain(|name, _| {
+      let replaced = dir.join(format!("{name}.wasm")).exists();
+      if replaced {
+         log::info!("{name}: the .wasm build replaces the .js one");
+      }
+      !replaced
+   });
    for (name, loaded) in &mut plugins {
       let enabled = if Header::from(loaded.source.as_str()).default_off {
          choices.enabled.contains(name)

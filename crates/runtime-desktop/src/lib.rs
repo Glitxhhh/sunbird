@@ -5,8 +5,11 @@
 #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
 
 mod accessories;
+mod avatar_viewer;
 mod badges;
+mod cache;
 mod call_idle;
+mod channels;
 mod client_commands;
 mod commands;
 mod composer;
@@ -15,18 +18,22 @@ mod context_menu;
 mod counts;
 mod discord;
 mod discord_version;
+mod edge_scroll;
 mod double_click;
 mod emoji;
 mod fetch;
+mod forward;
 mod gateway_send;
 mod gpui;
 mod gpui_font;
 mod gpui_theme;
 mod headers;
 mod health;
+mod holds;
 mod icons;
 mod js;
 mod located;
+mod looks;
 pub mod mana_theme;
 mod members;
 mod message;
@@ -38,6 +45,9 @@ mod ready;
 mod recovery;
 #[cfg(windows)]
 mod restart;
+mod rows;
+mod selectable;
+mod server_list;
 mod server_tooltip;
 mod settings;
 mod shortcuts;
@@ -45,9 +55,13 @@ mod sidebar;
 mod spotify;
 mod staff;
 mod sticker;
+mod stream;
 mod toolbar;
+mod user_panel;
+mod views;
 
 use std::{
+   collections::HashMap,
    ffi::c_void,
    path::{
       Path,
@@ -55,6 +69,7 @@ use std::{
    },
    sync::{
       Arc,
+      LazyLock,
       Mutex,
       PoisonError,
    },
@@ -63,11 +78,30 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
+   ButtonSpec,
+   ChoiceSpec,
+   Decoration,
    Error,
+   Here,
+   Holding,
+   IconSpec,
+   Look,
+   LookError,
+   MountSlot,
    Notice,
+   PageEvent,
+   PageSpec,
+   Picker,
    Platform,
    Plugin,
+   ShortcutSpec,
    Started,
+   ThemeInfo,
+   Tweak,
+   UiRefusal,
+   WasmAction,
+   WasmDecorator,
+   WasmTab,
    discord::{
       Authorization,
       DiscordError,
@@ -83,6 +117,7 @@ use phoenix_runtime::{
       Done,
    },
    store::{
+      self,
       Rows,
       StoreError,
    },
@@ -93,7 +128,36 @@ use rquickjs::{
    Object,
 };
 
+use crate::{
+   call_idle::Timer,
+   composer::buttons,
+   counts::Count,
+   holds::Hold,
+};
+use crate::os::{
+   DesktopOs,
+   Os,
+};
+
 struct Desktop;
+
+/// The slot each mounted wasm button is drawn in, by its id.
+static MOUNTED: LazyLock<Mutex<HashMap<u64, MountSlot>>> = LazyLock::new(Mutex::default);
+
+/// The modal each open wasm page is drawn in, by the page's id.
+static PAGES: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
+
+/// Wasm page `id` as a modal page holding its tree.
+fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
+   modal::PageModalSpec {
+      title:    page.title.clone(),
+      sections: vec![modal::ModalSection::Tree {
+         page:     id,
+         root:     page.root.clone(),
+         on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
+      }],
+   }
+}
 
 /// A `POST /ui/choose` or `POST /ui/sheet` body.
 #[derive(serde::Deserialize)]
@@ -179,10 +243,10 @@ pub(crate) unsafe fn hook_sret<F: Copy>(
 ) -> Option<F> {
    const { assert!(size_of::<F>() == size_of::<usize>()) };
    // SAFETY: forwarded from the caller.
-   #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
-   let hooked = unsafe { image.hook_sret_entry(target, detour) };
+   #[cfg(arm64_desktop)]
+   let hooked = unsafe { image.hook_sret_entry(target, detour, None) };
    // SAFETY: forwarded from the caller.
-   #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+   #[cfg(not(arm64_desktop))]
    let hooked = unsafe { image.hook_entry(target, detour) };
    let orig = match hooked {
       Ok(orig) => orig,
@@ -206,6 +270,7 @@ static PREPARED: Mutex<Option<(Image<'static>, &'static GatewayRegistry)>> = Mut
 /// reading the gateway registry and HTTP vtables once started, so hooks swapped
 /// later from [`start`]'s thread never run. [`start`] picks up what this
 /// hooked.
+#[expect(clippy::too_many_lines, reason = "one line per feature, in install order")]
 pub fn prepare(home: &Path) -> Result<(), Error> {
    use health::{
       critical,
@@ -218,7 +283,16 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    located::load(&image, home);
    let ix = located::LazyIndex::new(&image);
    critical("access_gate", open_access_gate(&image, &ix));
-   open_gate_extras(&image);
+   open_gate_extras(&image, &ix);
+   match config::read(home) {
+      Some(config) if config.patch_build_expiry => {
+         feature("build_expiry", || remove_build_expiry(&image, &ix));
+      },
+      Some(_) => {},
+      None => log::warn!(
+         "launcher.conf exists but cannot be read, leaving build expiry as shipped"
+      ),
+   }
    settings::install(&image, &ix);
    critical(
       "gpui",
@@ -234,8 +308,14 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(windows)]
    feature("restart", || restart::install(&image));
    feature("staff", || staff::prepare(&ix));
+   #[cfg(windows)]
+   modal::install_redraw(&ix);
    modal::install(&image);
    feature("modal_dismiss", || modal::install_dismiss(&ix));
+   if X86_CODE {
+      selectable::install(&ix);
+      edge_scroll::install(&ix);
+   }
    let modal = require(modal::hooked(), "Workspace::render_overlays is not hooked");
    health::record("notices", health::Kind::Feature, modal.clone());
    critical("modal", modal);
@@ -247,30 +327,39 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
    feature("accessories", || accessories::install(&image, &ix));
    feature("members", || members::install(&image));
+   feature("channels", || channels::install(&image, &ix));
    if let Some(header) = header {
       feature("headers", || headers::install(&image, header));
-      feature("message", || message::install(&image));
+      feature("message", || message::install(&ix));
    } else {
-      #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+      #[cfg(arm64_desktop)]
       feature("headers", || headers::arm64::install(&image));
    }
    feature("counts", || counts::install(&image, &ix));
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
-   feature("icons", || icons::install(&image));
+   feature("server_list", || server_list::install(&image, &ix));
+   feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
+   feature("icons", || icons::install(&image, &ix));
    feature("composer", || composer::install(&image));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
+   feature("user_panel", || user_panel::install(&image, &ix));
+   if X86_CODE {
+      views::install(&ix);
+   }
    feature("spotify", || spotify::install(&ix));
    feature("sidebar", || sidebar::install(&image, &ix));
+   feature("forward", || forward::install(&ix));
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
    feature("sticker", || sticker::install(&image, &ix));
+   feature("stream", || stream::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
-   feature("os_redraw", || <os::Os as os::DesktopOs>::install(&image));
+   feature("os_redraw", || Os::install(&image, &ix));
    #[cfg(target_os = "linux")]
    feature("shortcuts", shortcuts::linux::install);
    let walked = located::get("registry::gateway", || {
@@ -288,7 +377,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       registry.as_ref().map(|_| ()).map_err(ToString::to_string),
    );
    if registry.is_ok() {
-      #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+      // Before the direct-call hooks: READY is found from the handler's first
+      // call, which reads as the hook's jump once the handler is hooked.
+      feature("ready", || ready::install(&image, &ix));
+      #[cfg(arm64_desktop)]
       feature("direct_calls", || route_direct_calls(&image));
       discord::install(&image);
       critical(
@@ -299,9 +391,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       feature("optimistic_delete", || {
          accessories::install_optimistic_delete(&image, &ix);
       });
-      feature("ready", || ready::install(&image, &ix));
    }
-   #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+   #[cfg(arm64_desktop)]
    feature("message_writer", || message::writer::install(&image));
    health::log_summary();
    located::save();
@@ -314,11 +405,21 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
 }
 
 /// Opens the access gate for testing Discord without the plugin runtime.
-pub fn open_gate_only() -> Result<(), Error> {
+pub fn open_gate_only(home: &Path) -> Result<(), Error> {
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
-   let _ = open_access_gate(&image, &located::LazyIndex::new(&image));
-   open_gate_extras(&image);
+   let ix = located::LazyIndex::new(&image);
+   let _ = open_access_gate(&image, &ix);
+   open_gate_extras(&image, &ix);
+   match config::read(home) {
+      Some(config) if config.patch_build_expiry => {
+         remove_build_expiry(&image, &ix);
+      },
+      Some(_) => {},
+      None => log::warn!(
+         "launcher.conf exists but cannot be read, leaving build expiry as shipped"
+      ),
+   }
    #[cfg(windows)]
    restart::install(&image);
    Ok(())
@@ -390,11 +491,13 @@ fn open_access_gate(
 
 /// What opens beside the gate: message alerts a gated client drops, and on
 /// macOS the webview stacking hCaptcha needs.
-fn open_gate_extras(image: &Image<'static>) {
+fn open_gate_extras(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
    if X86_CODE {
       health::feature("notification_gate", || open_notification_gate(image));
    } else {
-      health::feature("notification_gate", || close_enforced(image));
+      health::feature("notification_gate", || close_enforced(image, ix));
+      // Linux's webviews have no frame to order under.
+      #[cfg(target_os = "macos")]
       health::feature("webview_pages", || keep_pages_over_frame(image));
    }
 }
@@ -402,7 +505,20 @@ fn open_gate_extras(image: &Image<'static>) {
 /// Makes macOS's `client_access::enforced` answer false. `push_access` asks it
 /// without the access function and drops every message alert for a gated
 /// account, notifications and their sounds included.
-fn close_enforced(image: &Image<'static>) {
+#[cfg_attr(
+   not(target_os = "linux"),
+   expect(
+      unused_variables,
+      reason = "macOS reads `enforced` off the access read"
+   )
+)]
+fn close_enforced(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
+   // Linux's access read doesn't call `enforced`, which is found by shape.
+   #[cfg(target_os = "linux")]
+   let enforced = located::get("locate::elf_access_enforced", || {
+      phoenix_sigs::locate::elf_access_enforced(ix).map(|func| func.start)
+   });
+   #[cfg(not(target_os = "linux"))]
    let enforced = phoenix_sigs::macos::access_read(image)
       .and_then(|read| phoenix_sigs::macos::access_enforced(image, read));
    // SAFETY: as for the access function in `open_access_gate`.
@@ -416,6 +532,7 @@ fn close_enforced(image: &Image<'static>) {
 /// Keeps macOS embedded webviews above `GPUIView` so mouse clicks reach
 /// interactive modals like hCaptcha (release builds ignore
 /// `LIBDISCORD_MAC_PAGES_OVER_FRAME`).
+#[cfg(target_os = "macos")]
 fn keep_pages_over_frame(image: &Image<'static>) {
    let func = match phoenix_sigs::macos::pages_under_frame(image) {
       Ok(func) => func,
@@ -435,7 +552,7 @@ fn keep_pages_over_frame(image: &Image<'static>) {
 /// handler directly past the registry (macOS deletes your own message that
 /// way). Each stub passes its own trampoline in `x3` so events missing from the
 /// registry still fall back to Discord's original handler.
-#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+#[cfg(arm64_desktop)]
 fn route_direct_calls(image: &Image<'static>) {
    let detour = phoenix_runtime::gateway::entry_detour_with_fallback();
    let handlers = phoenix_runtime::gateway::handlers();
@@ -483,6 +600,33 @@ fn open_notification_gate(image: &Image<'static>) {
    }
 }
 
+/// Rewrites `build_expiry`'s state to its own "not expiring" path, so a build
+/// past its 14-day window keeps connecting instead of dropping the gateway
+/// and blocking on "Build expired".
+fn remove_build_expiry(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let found = match crate::located::get("build_expiry::state", || {
+      phoenix_sigs::locate::build_expiry::state(ix)
+   }) {
+      Ok(found) => found,
+      Err(err) => {
+         log::warn!("build expiry: {err}, leaving it");
+         return;
+      },
+   };
+   // The function's own "not expiring" tail, which reads nothing relative to
+   // where it runs.
+   let Some(never) = image.read(found.tail, found.len).map(<[u8]>::to_vec) else {
+      log::warn!("build expiry: the tail at {:#x} is not mapped, leaving it", found.tail);
+      return;
+   };
+   // SAFETY: Discord's own code, written from `DllMain` or the constructor
+   // before it runs.
+   match unsafe { image.write_code(found.state, &never) } {
+      Ok(()) => log::info!("build expiry: off"),
+      Err(err) => log::error!("build expiry: {err}"),
+   }
+}
+
 impl Platform for Desktop {
    fn send(&self, request: &Request) -> Result<Response, FetchError> {
       fetch::send(request)
@@ -522,6 +666,275 @@ impl Platform for Desktop {
                }
             },
          }
+      })
+   }
+
+   fn mount_button(
+      &self,
+      _plugin: &str,
+      slot: MountSlot,
+      id: u64,
+      button: &ButtonSpec,
+   ) -> Result<(), UiRefusal> {
+      let drawn = match slot {
+         MountSlot::ComposerActions => buttons::hooked(),
+         MountSlot::HeaderActions => toolbar::ready(),
+         MountSlot::ServerList => server_list::ready(),
+      };
+      if !drawn {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      MOUNTED
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .insert(id, slot);
+      self.update_button(id, button);
+      Ok(())
+   }
+
+   fn update_button(&self, id: u64, button: &ButtonSpec) {
+      const ACCENT: u32 = 0xFF58_65F2;
+
+      let slot = MOUNTED
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .get(&id)
+         .copied();
+      let label = button.label.clone();
+      match slot {
+         Some(MountSlot::ComposerActions) => {
+            let icon = button.icon.as_ref().and_then(icons::path);
+            buttons::set(buttons::Button {
+               id,
+               label,
+               tint: button.active.then_some(ACCENT),
+               icon,
+            });
+         },
+         Some(MountSlot::HeaderActions) => {
+            let name = match &button.icon {
+               Some(IconSpec::Mana(name)) => Some(name.as_str()),
+               Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
+            };
+            // The toolbar draws only Mana icons, so anything else shows the
+            // plugin glyph.
+            let icon = context_menu::map_icon(name).or_else(|| context_menu::map_icon(None));
+            if let Some(icon) = icon {
+               toolbar::set(id, icon, label, 0);
+            }
+         },
+         Some(MountSlot::ServerList) => server_list::set(server_list::Button { id, label }),
+         None => {},
+      }
+   }
+
+   fn unmount(&self, id: u64) {
+      let slot = MOUNTED
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .remove(&id);
+      match slot {
+         Some(MountSlot::ComposerActions) => buttons::remove(&[id]),
+         Some(MountSlot::HeaderActions) => toolbar::remove(id),
+         Some(MountSlot::ServerList) => server_list::remove(&[id]),
+         None => {},
+      }
+   }
+
+   fn add_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
+      shortcuts::hold_wasm(id, phoenix_ui_desktop::Shortcut {
+         key:   shortcut.key,
+         ctrl:  shortcut.ctrl,
+         shift: shortcut.shift,
+         alt:   shortcut.alt,
+      });
+      Ok(())
+   }
+
+   fn remove_shortcut(&self, id: u64) {
+      shortcuts::release_wasm(id);
+   }
+
+   fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
+      if !modal::hooked() {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      let dismissed: Arc<dyn Fn() + Send + Sync> =
+         Arc::new(move || phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed));
+      let shown = modal::open_page_closing(page_modal(id, page), Some(dismissed));
+      PAGES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .insert(id, shown);
+      Ok(())
+   }
+
+   fn update_page(&self, id: u64, page: &PageSpec) {
+      let shown = PAGES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .get(&id)
+         .copied();
+      if let Some(shown) = shown {
+         modal::replace_page(shown, page_modal(id, page));
+      }
+   }
+
+   fn close_page(&self, id: u64) {
+      let shown = PAGES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .remove(&id);
+      if let Some(shown) = shown {
+         modal::close_page(shown);
+      }
+   }
+
+   fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
+      let hold = match tweak {
+         Tweak::HideFriendRequestCount => Hold::HiddenCount(Count::FriendRequests),
+         Tweak::HideMessageRequestCount => Hold::HiddenCount(Count::MessageRequests),
+         Tweak::KeepDmCalls => Hold::CallIdleOff(Timer::DmCall),
+         Tweak::NoAfkMove => Hold::CallIdleOff(Timer::GuildAfk),
+         Tweak::SaveAvatars => Hold::AvatarViewer,
+         Tweak::CollapseChannels => Hold::CollapsedChannels,
+         Tweak::StayAfterForward => Hold::StayAfterForward,
+         Tweak::SpotifyKeepPlayingInVoice => Hold::Spotify(spotify::Tweak::NoAutoPause),
+         Tweak::SpotifyKeepActivityWhenIdle => Hold::Spotify(spotify::Tweak::IdleActivity),
+         Tweak::UnlockStreamQuality => Hold::StreamQuality,
+         Tweak::NoHaptics => return Err(UiRefusal::NotOnThisPlatform),
+      };
+      holds::take(plugin, hold)
+         .map(Holding::Tweak)
+         .ok_or(UiRefusal::NotFoundInThisBuild)
+   }
+
+   fn hide(&self, plugin: &str, id: &str) -> Result<Holding, UiRefusal> {
+      if id != "composer.gift" {
+         return Err(UiRefusal::NotOnThisPlatform);
+      }
+      holds::take(plugin, Hold::HiddenGift)
+         .map(Holding::Hidden)
+         .ok_or(UiRefusal::NotFoundInThisBuild)
+   }
+
+   fn let_go(&self, holding: Holding) {
+      match holding {
+         Holding::Tweak(id) | Holding::Hidden(id) => holds::release(id),
+      }
+   }
+
+   fn pickers(&self, picker: Picker, on: bool) {
+      match picker {
+         Picker::Emoji => emoji::unlock_wasm(on),
+         Picker::Sticker => sticker::set_wasm(on),
+      }
+   }
+
+   fn here(&self) -> Here {
+      #[derive(serde::Deserialize)]
+      struct Me {
+         id: String,
+      }
+
+      #[derive(serde::Deserialize)]
+      struct Selected {
+         channel_id: String,
+      }
+
+      let Some(database) = phoenix_runtime::state()
+         .and_then(|state| store::database(&state.files_dir()).ok())
+      else {
+         return Here::default();
+      };
+      let meta = |key| store::meta(&database, key).ok().flatten();
+      Here {
+         channel: meta("selected")
+            .and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
+            .map(|selected| selected.channel_id),
+         guild:   None,
+         me:      meta("me")
+            .and_then(|raw| serde_json::from_str::<Me>(&raw).ok())
+            .map(|me| me.id),
+      }
+   }
+
+   fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
+      double_click::set_wasm_active(on);
+      Ok(())
+   }
+
+   fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
+      if !gpui_theme::is_supported() {
+         return Err(LookError::NotOnThisPlatform);
+      }
+      Ok(gpui_theme::list(&looks::themes_dir())
+         .into_iter()
+         .map(|theme| {
+            ThemeInfo {
+               file:        theme.file,
+               name:        theme.name,
+               description: theme.description,
+               author:      theme.author,
+            }
+         })
+         .collect())
+   }
+
+   fn set_look(&self, id: u64, look: &Look) -> Result<(), LookError> {
+      let owner = looks::Owner::Wasm(id);
+      match look {
+         Look::ThemeFile(file) => looks::apply_file(owner, file).map_err(LookError::Failed),
+         Look::ThemeCss(css) => {
+            if !gpui_theme::is_supported() {
+               return Err(LookError::NotOnThisPlatform);
+            }
+            looks::set_css(owner, css)
+               .then_some(())
+               .ok_or_else(|| LookError::Failed("the CSS sets no supported tokens".to_owned()))
+         },
+         Look::Fonts { main, mono } => {
+            if !gpui_font::is_supported() {
+               return Err(LookError::NotOnThisPlatform);
+            }
+            looks::set_fonts(owner, main, mono);
+            Ok(())
+         },
+      }
+   }
+
+   fn drop_look(&self, id: u64) {
+      looks::release(&looks::Owner::Wasm(id));
+   }
+
+   fn open_themes_folder(&self) -> Result<(), LookError> {
+      let dir = looks::themes_dir();
+      std::thread::spawn(move || gpui_theme::open_dir(&dir));
+      Ok(())
+   }
+
+   fn font_families(&self) -> Result<Vec<String>, LookError> {
+      if !gpui_font::is_supported() {
+         return Err(LookError::NotOnThisPlatform);
+      }
+      Ok(gpui_font::families())
+   }
+
+   fn restart(&self) -> Result<(), LookError> {
+      recovery::restart().map_err(LookError::Failed)
+   }
+
+   fn copy(&self, text: &str) -> Result<(), UiRefusal> {
+      phoenix_ui_desktop::copy(text).map_err(|err| {
+         log::warn!("copy: {err}");
+         UiRefusal::Failed
+      })
+   }
+
+   fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
+      phoenix_ui_desktop::open_url(url).map_err(|err| {
+         log::warn!("open {url}: {err}");
+         UiRefusal::Failed
       })
    }
 
@@ -584,6 +997,10 @@ impl Platform for Desktop {
       );
       phoenix_ui_desktop::notify("Sunbird ready", Some(&ready_body));
       std::thread::spawn(discord_version::check);
+      match phoenix_ui_desktop::claim_links() {
+         Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
+         Err(err) => log::info!("discord links stay with Discord: {err}"),
+      }
       let config = config::load();
       if config.auto_update {
          std::thread::spawn(|| {
@@ -604,6 +1021,20 @@ impl Platform for Desktop {
 
    fn toast(&self, message: &str) {
       phoenix_ui_desktop::toast(message);
+   }
+
+   fn banner(&self, plugin: &str, title: &str, body: Option<&str>, sticky: bool) {
+      let shown = notices::show(notices::Notice {
+         source:    plugin.to_owned(),
+         title:     title.to_owned(),
+         body:      body.map(str::to_owned),
+         accent:    None,
+         duration:  (!sticky).then_some(notices::DURATION),
+         pressable: false,
+      });
+      if shown.is_none() {
+         phoenix_ui_desktop::notify(title, body);
+      }
    }
 
    fn notify(&self, notice: Notice<'_>) {
@@ -764,6 +1195,116 @@ impl Platform for Desktop {
          ", GET /ui, POST /ui/devtools, POST /ui/{choose,sheet}, GET /health, POST /commands, GET \
           /themes/tokens, POST /themes/reload, GET /themes/quick-css, POST /themes/quick-css"
       }
+   }
+
+   fn about(&self) -> Vec<(&'static str, String)> {
+      let health = health::snapshot();
+      let failed = health
+         .critical_failures()
+         .into_iter()
+         .chain(health.feature_failures())
+         .map(|patch| patch.name)
+         .collect::<Vec<_>>();
+      let patches = if failed.is_empty() {
+         format!("all {} ok", health.patches.len())
+      } else {
+         format!(
+            "{} of {} failed: {}",
+            failed.len(),
+            health.patches.len(),
+            failed.join(", ")
+         )
+      };
+      vec![
+         ("System", format!("{} ({})", Os::system(), std::env::consts::ARCH)),
+         (
+            "Discord",
+            discord_version::installed().unwrap_or_else(|| "unknown".to_owned()),
+         ),
+         ("Patches", patches),
+      ]
+   }
+
+   fn choose(
+      &self,
+      title: Option<&str>,
+      message: Option<&str>,
+      options: &[ChoiceSpec],
+   ) -> Result<Option<u32>, UiRefusal> {
+      let body = message.map(|text| {
+         modal::ModalSection::Text {
+            title: None,
+            text:  text.to_owned(),
+         }
+      });
+      let items = options
+         .iter()
+         .map(|option| {
+            modal::ChoiceOption {
+               label:  option.label.clone(),
+               danger: option.danger,
+            }
+         })
+         .collect();
+      let title = title.unwrap_or("Sunbird").to_owned();
+      let picked = modal::ask(title, body, items, Duration::from_secs(600));
+      Ok(u32::try_from(picked).ok())
+   }
+
+   fn action_added(&self, action: &WasmAction) {
+      context_menu::wasm_added(action);
+   }
+
+   fn action_removed(&self, action: &WasmAction) {
+      context_menu::wasm_removed(action.id);
+   }
+
+   fn decorator_added(&self, decorator: &WasmDecorator) {
+      redecorate(decorator.decoration, None);
+   }
+
+   fn decorator_removed(&self, decorator: &WasmDecorator) {
+      redecorate(decorator.decoration, None);
+   }
+
+   fn tab_added(&self, tab: &WasmTab) -> Result<(), UiRefusal> {
+      context_menu::tab_added(tab);
+      Ok(())
+   }
+
+   fn tab_removed(&self, tab: &WasmTab) {
+      context_menu::tab_removed(tab.id);
+   }
+
+   fn show_tab(
+      &self,
+      _tab: &WasmTab,
+      _user: u64,
+      id: u64,
+      page: &PageSpec,
+   ) -> Result<(), UiRefusal> {
+      self.open_page(id, page)
+   }
+
+   fn redecorate(&self, decorator: &WasmDecorator, id: Option<u64>) {
+      redecorate(decorator.decoration, id);
+   }
+}
+
+/// Forgets what was drawn at `decoration` for `id`, or for every item.
+fn redecorate(decoration: Decoration, id: Option<u64>) {
+   match decoration {
+      Decoration::MessageContent | Decoration::MessageHeader => accessories::redecorate(id),
+      Decoration::ServerTooltip => server_tooltip::redecorate(id),
+      Decoration::ProfileSection => {},
+      Decoration::MemberName
+      | Decoration::AuthorName
+      | Decoration::ChannelStart
+      | Decoration::ChannelEnd => {
+         if let Some(place) = members::Place::of(decoration) {
+            place.decorations().redecorate(id);
+         }
+      },
    }
 }
 
