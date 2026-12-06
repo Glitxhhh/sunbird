@@ -105,42 +105,49 @@ async function sendPart(channelId: string, content: string): Promise<boolean> {
   return false;
 }
 
-async function sendChunks(channelId: string, chunks: string[], delayMs: number): Promise<number> {
+/**
+ * Sends `rest` after the first part, which Phoenix sends itself. Returns how many of them went.
+ * Each waits `delayMs` first, which also keeps them behind Phoenix's own request.
+ */
+async function sendRest(channelId: string, rest: string[], delayMs: number): Promise<number> {
   let sent = 0;
   try {
-    for (const [index, content] of chunks.entries()) {
+    for (const content of rest) {
+      await phoenix.sleep(delayMs);
       if (!(await sendPart(channelId, content))) throw new Error("Discord refused a part");
       sent++;
-      if (index < chunks.length - 1) await phoenix.sleep(delayMs);
     }
   } catch (error) {
-    phoenix.log.error(`Failed after sending ${sent}/${chunks.length} message parts.`, error);
+    phoenix.log.error(`Failed after sending ${sent + 1}/${rest.length + 1} message parts.`, error);
   }
   return sent;
 }
 
-async function run(text: string, channelId: string, limit: number) {
-  // Equicord skips the slowmode wait for members who can manage messages. Plugins cannot read
-  // permissions, so everyone waits out the slowmode.
+async function finish(channelId: string, rest: string[]) {
+  // Phoenix is already sending the first part, so the slowmode can only be read now. Equicord
+  // skips the wait for members who can manage messages, but plugins cannot read permissions, so
+  // everyone waits out the slowmode.
   const slowmode = await slowmodeOf(channelId);
   if (slowmode > 0 && (!settings.splitInSlowmode || slowmode > clamp(settings.slowmodeMax, 1, 30))) {
-    phoenix.ui.toast("Cannot split this message because of the channel's slowmode.");
-    phoenix.ui.copy(text);
+    phoenix.ui.toast("Sent the first part only: the channel's slowmode is too long to split. The rest is copied.");
+    phoenix.ui.copy(rest.join(""));
     return;
   }
   const delayMs = Math.max(clamp(settings.sendDelay, 0.5, 10) * 1000, slowmode * 1000 + (slowmode ? SLOWMODE_BUFFER_MS : 0));
-  const chunks = splitMessage(text, limit, settings.splitMode as SplitMode);
-  const sent = await sendChunks(channelId, chunks, delayMs);
-  if (sent !== chunks.length) {
+  const sent = await sendRest(channelId, rest, delayMs);
+  if (sent !== rest.length) {
     // The message box is already cleared and cannot be written to, so the rest goes to the clipboard.
-    phoenix.ui.copy(chunks.slice(sent).join(""));
-    phoenix.ui.toast(`Only ${sent}/${chunks.length} message parts were sent, the rest is copied.`);
+    phoenix.ui.copy(rest.slice(sent).join(""));
+    phoenix.ui.toast(`Only ${sent + 1}/${rest.length + 1} message parts were sent, the rest is copied.`);
   }
 }
 
+// The first part goes out as the message itself, so Phoenix has nothing left to mark as failed.
+// Cancelling the send and posting every part here left a failed copy of the whole text behind.
 phoenix.messages.onSend((text, ctx) => {
   const limit = premium ? NITRO_MESSAGE_LIMIT : MESSAGE_LIMIT;
   if (text.length <= limit || !ctx.channelId) return;
-  run(text, ctx.channelId, limit).catch((error) => phoenix.log.error("split failed", error));
-  return false;
+  const [first, ...rest] = splitMessage(text, limit, settings.splitMode as SplitMode);
+  finish(ctx.channelId, rest).catch((error) => phoenix.log.error("split failed", error));
+  return first;
 });
