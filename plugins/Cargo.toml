@@ -36,6 +36,7 @@ members  = [
   "no-profile-themes",
   "no-reply-mention",
   "notification-volume",
+  "questify",
   "quick-delete",
   "read-all",
   "reverse-image-search",
