@@ -7,9 +7,15 @@
 #   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-macos.sh | sh
 #   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-macos.sh | sh -s -- "/path/to/Discord Phoenix.app"
 #   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-macos.sh | sh -s -- --uninstall
+#   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-macos.sh | sh -s -- --channel prerelease
 #
 # The launcher runs a newer copy of this with --launcher-only, which rewrites
 # Sunbird.app where it is and keeps the loader it has.
+#
+# --channel stable|prerelease (or SUNBIRD_CHANNEL) picks where Sunbird updates
+# from and saves it in launcher.conf, where Sunbird's settings switch it too.
+# Running this again with --channel stable is how a prerelease that won't
+# start goes back.
 #
 # SUNBIRD_SITE points it at a local server for testing.
 #
@@ -22,10 +28,26 @@ set -eu
 site=${SUNBIRD_SITE:-https://assets.sunbird.tools}
 home="$HOME/Library/Application Support/Sunbird"
 launcher_only=
-if [ "${1:-}" = --launcher-only ]; then
-   launcher_only=1
+channel=${SUNBIRD_CHANNEL:-}
+while :; do
+   case ${1:-} in
+      --launcher-only) launcher_only=1 ;;
+      --channel=*) channel=${1#--channel=} ;;
+      --channel)
+         channel=${2:-}
+         [ $# -ge 2 ] && shift
+         ;;
+      *) break ;;
+   esac
    shift
-fi
+done
+case $channel in
+   '' | stable | prerelease) ;;
+   *)
+      echo "There is no Sunbird channel named '$channel'. Use stable or prerelease." >&2
+      exit 1
+      ;;
+esac
 # /Applications is writable by admin accounts only. A refresh keeps Sunbird.app
 # where it is.
 if [ -n "$launcher_only" ] && [ -d /Applications/Sunbird.app ]; then
@@ -47,16 +69,16 @@ if [ "${1:-}" = --uninstall ]; then
    exit 0
 fi
 
-if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
-   echo "Discord Phoenix for macOS runs on Apple silicon only." >&2
+if [ "$(uname -s)" != Darwin ]; then
+   echo "This installer is for macOS." >&2
    exit 1
 fi
 
 # What the site serves is loaded into Discord, so only https, or plain http to
 # this machine for testing.
 case $site in
-   https://*) proto==https ;;
-   http://127.0.0.1 | http://127.0.0.1[:/]* | http://localhost | http://localhost[:/]*) proto==http ;;
+   https://*) proto='=https' ;;
+   http://127.0.0.1 | http://127.0.0.1[:/]* | http://localhost | http://localhost[:/]*) proto='=http' ;;
    *)
       echo "SUNBIRD_SITE must be https:// or a localhost server, not $site" >&2
       exit 1
@@ -84,7 +106,8 @@ if [ -n "$discord" ] && ! is_phoenix "$discord"; then
    exit 1
 fi
 if [ -z "$discord" ]; then
-   for candidate in "/Applications/Discord Phoenix.app" "$HOME/Applications/Discord Phoenix.app"; do
+   for candidate in "/Applications/Discord Phoenix.app" "$HOME/Applications/Discord Phoenix.app" \
+      "/Applications/Discord Development.app" "$HOME/Applications/Discord Development.app"; do
       if is_phoenix "$candidate"; then
          discord=$candidate
          break
@@ -137,59 +160,51 @@ site=$(q "$site")
 discord=$(q "$discord")
 app=$(q "$app")
 copy="\$home/Sunbird.app"
+# Package 2.0.2 renamed the executable to "Discord Development".
+exe=\$(/usr/bin/plutil -extract CFBundleExecutable raw "\$discord/Contents/Info.plist" 2>/dev/null || echo Discord)
+# Intel Macs, and Apple silicon running Discord's Intel build under Rosetta,
+# load the x86_64 loader. Launch Services runs this script under Rosetta when
+# it is installed, where uname says x86_64, so ask the hardware.
+arch=arm64
+case \$(/usr/bin/file -b "\$discord/Contents/MacOS/\$exe" 2>/dev/null) in
+   *arm64*) ;;
+   *x86_64*) arch=x86_64 ;;
+esac
+[ "\$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] || arch=x86_64
+loader_fits() { /usr/bin/file -b "\$home/libphoenix.dylib" 2>/dev/null | grep -q "\$arch"; }
 # Bumped when the copy's branding changes, so existing copies are rebuilt.
 brand=4
 fetch() { /usr/bin/curl -fsSL --proto $proto --proto-redir =https "\$@" 2>/dev/null; }
 # CRC-32 as version.json lists it: gzip's trailer holds it, little-endian.
 crc32() { gzip -c <"\$1" | tail -c8 | od -An -N4 -tu4 | tr -d ' \\n'; }
-fail() {
-   /usr/bin/osascript -e 'on run argv' -e 'display alert "Sunbird" message (item 1 of argv)' \\
-      -e 'end run' -- "\$1" >/dev/null 2>&1
-   echo "\$1" >&2
-   exit 1
+# "<release> <version> <crc>" of the loader version.json's discord_loaders
+# keeps for Discord build \$1 on platform \$2, the last release that ran on a
+# build the newest no longer does. The map comes last in version.json and
+# pretty-printed (web/tools/bundle-plugins.ts), one key per line.
+mapped() {
+   printf '%s\n' "\$manifest" | /usr/bin/awk -v build="\"\$1\":" -v key="\"\$2\":" '
+      { line = \$0; gsub(/[ \t\r]/, "", line) }
+      !map { if (line == "\"discord_loaders\":{") { map = 1; depth = 1 }; next }
+      {
+         if (depth == 1 && index(line, build) == 1) entry = 1
+         if (entry && depth == 2 && index(line, "\"release\":\"") == 1) { release = substr(line, 12); sub(/".*/, "", release) }
+         if (entry && depth == 2 && index(line, "\"version\":\"") == 1) { version = substr(line, 12); sub(/".*/, "", version) }
+         if (entry && depth == 3 && index(line, key) == 1) { crc = substr(line, length(key) + 1); sub(/[^0-9].*/, "", crc) }
+         depth += gsub(/[{]/, "", line) - gsub(/[}]/, "", line)
+         if ((entry && depth == 1) || depth <= 0) exit
+      }
+      END { if (release != "" && version != "" && crc != "") print release, version, crc }'
 }
-
-# Sunbird's settings write this into the runtime's home; a loader that is
-# already here is kept when they turn updates off. --update always checks.
-conf="\${LIBDISCORD_DATA_DIR:-\$HOME/Library/Application Support/libdiscord}/sunbird/launcher.conf"
-manifest= version=
-if [ "\${1:-}" = --update ] || [ ! -f "\$home/libphoenix.dylib" ] ||
-   ! grep -qx 'auto_update=false' "\$conf" 2>/dev/null; then
-   manifest=\$(fetch --max-time 5 "\$site/version.json")
-   version=\$(printf '%s\\n' "\$manifest" | sed -n 's/.*"loader": *"\([^"]*\)".*/\1/p')
-fi
-# A changed installer on the site rewrites this launcher, and the new one
-# carries on with this start. Any failure keeps this one.
-crc=\$(printf '%s\\n' "\$manifest" | sed -n 's/.*"sunbird-macos.sh": *\([0-9]*\).*/\1/p')
-if [ -n "\$crc" ] && [ "\${1:-}" != --update ] && [ -z "\${SUNBIRD_SELF_UPDATED:-}" ] &&
-   ! grep -qx 'auto_update=false' "\$conf" 2>/dev/null &&
-   [ -w "\$app/Contents" ] && [ -w "\$app/Contents/MacOS" ] &&
-   [ "\$crc" != "\$(cat "\$home/installer.crc" 2>/dev/null)" ]; then
-   tmp=\$(mktemp "\$home/installer.XXXXXX")
-   if fetch --max-time 30 -o "\$tmp" "\$site/plugins/sunbird-macos.sh" &&
-      [ "\$(head -c 9 "\$tmp")" = '#!/bin/sh' ] && [ "\$(crc32 "\$tmp")" = "\$crc" ] &&
-      SUNBIRD_SITE=\$site sh "\$tmp" --launcher-only "\$discord" >/dev/null 2>&1; then
-      rm -f "\$tmp"
-      exec env SUNBIRD_SELF_UPDATED=1 "\$app/Contents/MacOS/sunbird" "\$@"
-   fi
-   rm -f "\$tmp"
-fi
-unset SUNBIRD_SELF_UPDATED
-if [ -n "\$version" ] && { [ ! -f "\$home/libphoenix.dylib" ] || [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; }; then
-   tmp=\$(mktemp "\$home/libphoenix.dylib.XXXXXX")
-   if fetch --max-time 60 -o "\$tmp" "\$site/plugins/libphoenix-macos-arm64.dylib"; then
-      mv "\$tmp" "\$home/libphoenix.dylib"
-      echo "\$version" >"\$home/version"
-   else
-      rm -f "\$tmp"
-   fi
-fi
-[ "\${1:-}" = --update ] && exit 0
-[ -d "\$discord" ] || fail "Discord Phoenix is gone from \$discord. Run the Sunbird installer again."
-
-# Rebuilt when Discord's executable changed, or when the copy lost its ad hoc
-# signature, which Discord's updater would put back. An update the updater
-# installed into the copy is newer than Discord Phoenix, so it is kept.
+# A bundle's build as Sunbird's runtime reads it: the release and build
+# number, or the build alone once it carries the release (2.0.100825).
+bundle_build() {
+   short=\$(/usr/bin/plutil -extract CFBundleShortVersionString raw "\$1/Contents/Info.plist" 2>/dev/null) &&
+      number=\$(/usr/bin/plutil -extract CFBundleVersion raw "\$1/Contents/Info.plist" 2>/dev/null) || return 0
+   case \$number in
+      *.*) echo "\$number" ;;
+      *) echo "\$short.\$number" ;;
+   esac
+}
 bundle_version() { /usr/bin/plutil -extract CFBundleVersion raw "\$1/Contents/Info.plist" 2>/dev/null; }
 version_gt() {
    [ -n "\$1" ] && [ -n "\$2" ] && /usr/bin/awk -v a="\$1" -v b="\$2" 'BEGIN {
@@ -202,11 +217,113 @@ version_gt() {
       exit 1;
    }'
 }
+fail() {
+   /usr/bin/osascript -e 'on run argv' -e 'display alert "Sunbird" message (item 1 of argv)' \\
+      -e 'end run' -- "\$1" >/dev/null 2>&1
+   echo "\$1" >&2
+   exit 1
+}
+
+# Sunbird's settings write this into the runtime's home; a loader that is
+# already here is kept when they turn updates off. --update always checks.
+conf="\${LIBDISCORD_DATA_DIR:-\$HOME/Library/Application Support/libdiscord}/sunbird/launcher.conf"
+# The update channel is launcher.conf's, or SUNBIRD_CHANNEL's (the installer's
+# --channel), which is saved there for Sunbird's settings and later starts. It
+# is unset after, so a restart follows a switch made in the settings since.
+channel=\$(sed -n 's/^ *channel *= *//p' "\$conf" 2>/dev/null | tail -n 1 | tr -d ' \\r')
+[ "\$channel" = prerelease ] || channel=stable
+case \${SUNBIRD_CHANNEL:-} in
+   '') ;;
+   stable | prerelease)
+      if [ "\$SUNBIRD_CHANNEL" != "\$channel" ]; then
+         mkdir -p "\${conf%/*}" &&
+            { grep -v '^ *channel *=' "\$conf" 2>/dev/null; echo "channel=\$SUNBIRD_CHANNEL"; } >"\$conf.\$\$" &&
+            mv -f "\$conf.\$\$" "\$conf"
+      fi
+      channel=\$SUNBIRD_CHANNEL
+      ;;
+   *) echo "Ignoring SUNBIRD_CHANNEL=\$SUNBIRD_CHANNEL, which is neither stable nor prerelease." >&2 ;;
+esac
+unset SUNBIRD_CHANNEL
+base=\$site
+[ "\$channel" = prerelease ] && base=\$site/prerelease
+# Prerelease loaders carry -pre. in their version, so a loader from the other
+# channel is replaced even with updates off.
+case \$(cat "\$home/version" 2>/dev/null) in
+   *-pre.*) have=prerelease ;;
+   *) have=stable ;;
+esac
+manifest= version=
+if [ "\${1:-}" = --update ] || ! loader_fits || [ "\$have" != "\$channel" ] ||
+   ! grep -qx 'auto_update=false' "\$conf" 2>/dev/null; then
+   manifest=\$(fetch --max-time 5 "\$base/version.json")
+   version=\$(printf '%s\\n' "\$manifest" | sed -n 's/.*"loader": *"\([^"]*\)".*/\1/p')
+fi
+# A changed installer on the site rewrites this launcher, and the new one
+# carries on with this start. Any failure keeps this one.
+crc=\$(printf '%s\\n' "\$manifest" | sed -n 's/.*"sunbird-macos.sh": *\([0-9]*\).*/\1/p')
+if [ -n "\$crc" ] && [ "\${1:-}" != --update ] && [ -z "\${SUNBIRD_SELF_UPDATED:-}" ] &&
+   ! grep -qx 'auto_update=false' "\$conf" 2>/dev/null &&
+   [ -w "\$app/Contents" ] && [ -w "\$app/Contents/MacOS" ] &&
+   [ "\$crc" != "\$(cat "\$home/installer.crc" 2>/dev/null)" ]; then
+   tmp=\$(mktemp "\$home/installer.XXXXXX")
+   if fetch --max-time 30 -o "\$tmp" "\$base/plugins/sunbird-macos.sh" &&
+      [ "\$(head -c 9 "\$tmp")" = '#!/bin/sh' ] && [ "\$(crc32 "\$tmp")" = "\$crc" ] &&
+      SUNBIRD_SITE=\$site sh "\$tmp" --launcher-only "\$discord" >/dev/null 2>&1; then
+      rm -f "\$tmp"
+      exec env SUNBIRD_SELF_UPDATED=1 "\$app/Contents/MacOS/sunbird" "\$@"
+   fi
+   rm -f "\$tmp"
+fi
+unset SUNBIRD_SELF_UPDATED
+# The Discord build this start runs: the copy, when Discord's updater left a
+# newer build in it than Discord Phoenix has (the rebuild below keeps it), else
+# Discord Phoenix's. One the newest loader no longer runs on gets the last
+# loader that did, which the site keeps at its root for every channel.
+build=\$(bundle_build "\$discord")
+if [ -d "\$copy" ] && version_gt "\$(bundle_version "\$copy")" "\$(bundle_version "\$discord")"; then
+   build=\$(bundle_build "\$copy")
+fi
+case \$build in *[!0-9.]* | .* | *.) build= ;; esac
+from=\$base/plugins/libphoenix-macos-\$arch.dylib
+want=\$(printf '%s\\n' "\$manifest" | sed -n "s/.*\"libphoenix-macos-\$arch.dylib\": *\([0-9]*\).*/\1/p")
+old=
+[ -n "\$build" ] && [ -n "\$version" ] && old=\$(mapped "\$build" "macos-\$arch")
+case \$old in
+   v[0-9]*' '*' '[0-9]*)
+      release=\${old%% *} rest=\${old#* }
+      case \$release\${rest%% *} in
+         *[!A-Za-z0-9.-]*) ;;
+         *)
+            version=\${rest%% *} want=\${rest#* }
+            from=\$site/loaders/\$release/libphoenix-macos-\$arch.dylib
+            ;;
+      esac
+      ;;
+esac
+if [ -n "\$version" ] && { ! loader_fits || [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; }; then
+   # dyld refuses to start Discord when the inserted library isn't one, so a
+   # captive portal's page must never replace it.
+   tmp=\$(mktemp "\$home/libphoenix.dylib.XXXXXX")
+   if fetch --max-time 60 -o "\$tmp" "\$from" &&
+      [ -n "\$want" ] && [ "\$(crc32 "\$tmp")" = "\$want" ]; then
+      mv "\$tmp" "\$home/libphoenix.dylib"
+      echo "\$version" >"\$home/version"
+   else
+      rm -f "\$tmp"
+   fi
+fi
+[ "\${1:-}" = --update ] && exit 0
+[ -d "\$discord" ] || fail "Discord Phoenix is gone from \$discord. Run the Sunbird installer again."
+
+# Rebuilt when Discord's executable changed, or when the copy lost its ad hoc
+# signature, which Discord's updater would put back. An update the updater
+# installed into the copy is newer than Discord Phoenix, so it is kept.
 needs_rebuild() {
    [ "\$stamp" != "\$(cat "\$home/stamp" 2>/dev/null)" ] ||
       ! /usr/bin/codesign -dv "\$copy" 2>&1 | grep -q 'Signature=adhoc'
 }
-stamp="\$(/usr/bin/stat -f '%m %z' "\$discord/Contents/MacOS/Discord") brand \$brand"
+stamp="\$(/usr/bin/stat -f '%m %z' "\$discord/Contents/MacOS/\$exe") brand \$brand"
 if needs_rebuild; then
    lock="\$home/rebuild.lock"
    locked=
@@ -279,7 +396,7 @@ fi
 # has Sunbird is brought forward by open.
 pids= sunbird=
 for pid in \$(/bin/ps -axo pid=,comm= | /usr/bin/awk \
-   -v phoenix="\$discord/Contents/MacOS/Discord" -v copy="\$copy/Contents/MacOS/Discord" \
+   -v phoenix="\$discord/Contents/MacOS/\$exe" -v copy="\$copy/Contents/MacOS/\$exe" \
    '{ pid = \$1; sub(/^ *[0-9]+ /, ""); if (\$0 == phoenix || \$0 == copy) print pid }'); do
    pids="\$pids \$pid"
    /usr/sbin/lsof -p "\$pid" 2>/dev/null | grep -q libphoenix && sunbird=1
@@ -370,9 +487,9 @@ if [ -n "$launcher_only" ] && [ -f "$home/libphoenix.dylib" ]; then
 fi
 # First download now, so a missing network shows up here rather than as a
 # Discord without Sunbird.
-echo "Downloading Sunbird..."
+echo "Downloading Sunbird${channel:+ ($channel)}..."
 rm -f "$home/version"
-"$app/Contents/MacOS/sunbird" --update
+SUNBIRD_CHANNEL=$channel "$app/Contents/MacOS/sunbird" --update
 if [ -f "$home/libphoenix.dylib" ]; then
    echo "Sunbird is installed at $app. Quit Discord, then open Sunbird from there or Spotlight."
 else

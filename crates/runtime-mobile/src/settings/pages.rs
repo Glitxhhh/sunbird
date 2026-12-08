@@ -56,6 +56,14 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
          .iter()
          .enumerate()
          .map(|(index, plugin)| {
+            if !plugin.state.supported() {
+               return button_row(
+                  &format!("{} (Unsupported)", plugin.name),
+                  ICON_PLUGIN,
+                  Some(Press::OpenPlugin(index)),
+                  true,
+               );
+            }
             let subtitle = plugin
                .state
                .error()
@@ -85,6 +93,7 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
    ]);
    std::iter::once(actions)
       .chain(updates_section())
+      .chain(channel_section())
       .chain([
          section("Plugins", rows),
          debug_section(),
@@ -193,6 +202,41 @@ fn sunbird_item() -> Option<Tree> {
    Some(column(12.0, kids))
 }
 
+/// The Stable/Prerelease switch. Android installs the other channel's loader
+/// in-app; an iOS loader comes only with a new IPA from the site, which
+/// patches stable, so iOS stays there.
+fn channel_section() -> Option<Tree> {
+   use phoenix_runtime::update::{
+      self,
+      Channel,
+   };
+   if !cfg!(target_os = "android") {
+      return None;
+   }
+   let chosen = update::channel();
+   let subtitle = match (chosen, Channel::of_build()) {
+      (Channel::Stable, Channel::Stable) => {
+         "Get Sunbird builds from the prerelease branch before they reach a release. They can \
+          break, and switching back is one tap."
+      },
+      (Channel::Prerelease, Channel::Prerelease) => {
+         "On prerelease builds. Turn this off, then tap Update to go back to Stable."
+      },
+      (Channel::Prerelease, Channel::Stable) => {
+         "Tap Update above to install the prerelease loader."
+      },
+      (Channel::Stable, Channel::Prerelease) => "Tap Update above to go back to the stable loader.",
+   };
+   Some(section("Update channel", vec![switch_row(
+      None,
+      "Prerelease builds",
+      Some(subtitle),
+      chosen == Channel::Prerelease,
+      Press::ToggleChannel,
+      Press::ToggleChannel,
+   )]))
+}
+
 /// "a, b and 3 more have updates".
 fn summary(plugins: &[String]) -> Option<String> {
    match plugins {
@@ -293,9 +337,11 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
       .iter()
       .enumerate()
       .map(|(index, plugin)| {
-         let on = plugins
-            .iter()
-            .any(|other| other.name == plugin.name && (other.installed || other.state.is_on()));
+         let present = plugins.iter().find(|other| other.name == plugin.name);
+         if !plugin.platform.supported() || present.is_some_and(|other| !other.state.supported()) {
+            return value_row(&plugin.name, "Unsupported");
+         }
+         let on = present.is_some_and(|other| other.installed || other.state.is_on());
          let subtitle = plugin.warning.as_ref().map_or_else(
             || plugin.description.clone(),
             |warning| format!("{} \u{26A0} {warning}", plugin.description),
@@ -317,7 +363,11 @@ fn debug_section() -> Tree {
       switch_row(
          None,
          "Staff unlock",
-         Some("Grant the staff flag to unlock Discord experiments"),
+         Some(if cfg!(target_os = "ios") {
+            "Unlock Discord's staff settings and developer tools; relaunch Discord to apply"
+         } else {
+            "Grant the staff flag to unlock Discord experiments"
+         }),
          phoenix_runtime::staff_enabled(),
          Press::ToggleStaff,
          Press::ToggleStaff,
@@ -348,7 +398,7 @@ pub fn install_sections(status: Option<&(String, i64)>, plugins: &[PluginInfo]) 
          InputKind::Text,
       )]),
       section("From a file", vec![button_row(
-         "Choose a .js file",
+         "Choose a .js or .wasm file",
          ICON_FILE,
          Some(Press::PickFile),
          false,

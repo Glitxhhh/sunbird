@@ -2,27 +2,38 @@
   description = "phoenix, a plugin framework for Discord's Rust mobile client";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst";
     fenix = {
       url = "github:nix-community/fenix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    crane.url = "github:ipetkov/crane";
   };
 
   outputs =
     {
       nixpkgs,
       fenix,
+      crane,
       ...
     }:
     let
       systems = [
         "x86_64-linux"
         "aarch64-linux"
+        "aarch64-darwin"
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
     in
     {
+      packages = forAllSystems (
+        system:
+        import ./nix/packages.nix {
+          pkgs = nixpkgs.legacyPackages.${system};
+          fenix = fenix.packages.${system};
+        }
+      );
+
       devShells = forAllSystems (
         system:
         let
@@ -70,6 +81,19 @@
           };
         }
       );
+
+      # Circus builds these on every patch set.
+      checks.x86_64-linux = import ./nix/checks.nix {
+        pkgs = import nixpkgs {
+          system = "x86_64-linux";
+          config = {
+            allowUnfree = true;
+            android_sdk.accept_license = true;
+          };
+        };
+        crane = crane;
+        fenix = fenix.packages.x86_64-linux;
+      };
 
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);
     };

@@ -1,10 +1,10 @@
-use std::sync::OnceLock;
+use std::sync::{
+   OnceLock,
+   atomic::AtomicBool,
+};
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::mana_theme::{
-   self,
-   SceneDraw,
-};
+use phoenix_sigs::locate::mana_theme::SceneDraw;
 
 use crate::gpui_theme::geometry::{
    QUAD_SIZE,
@@ -15,6 +15,29 @@ use crate::gpui_theme::geometry::{
 };
 
 static SCENE: OnceLock<SceneDraw> = OnceLock::new();
+/// Whether the renderer draw is hooked, so native libraries' draw callbacks
+/// run.
+pub static DRAW_HOOKED: AtomicBool = AtomicBool::new(false);
+
+/// Tells native libraries a draw of `renderer` starts, and that it ended when
+/// dropped.
+#[cfg(any(x86_desktop, arm64_desktop))]
+struct NativeDraw(usize);
+
+#[cfg(any(x86_desktop, arm64_desktop))]
+impl NativeDraw {
+   fn enter(renderer: usize) -> Self {
+      phoenix_runtime::native::draw(renderer, true);
+      Self(renderer)
+   }
+}
+
+#[cfg(any(x86_desktop, arm64_desktop))]
+impl Drop for NativeDraw {
+   fn drop(&mut self) {
+      phoenix_runtime::native::draw(self.0, false);
+   }
+}
 
 /// GPUI's `#[repr(C)]` shader structs, verified by `scene_draw`. Each
 /// `(radii, bounds)` pair names a `[f32; 4]` corner radii field and the
@@ -186,14 +209,15 @@ mod abi {
       // SAFETY: `a1` (`rsi` or `x1`) is `&Scene`; `_guard` restores radii on
       // exit.
       let _guard = unsafe { super::scale_scene_radii(a1) };
+      let _draw = super::NativeDraw::enter(a0);
       // SAFETY: forwarding all six register arguments to `orig`.
       unsafe { orig(a0, a1, a2, a3, a4, a5) }
    }
 }
 
-/// Windows `DirectXRenderer::draw` takes `(rcx, rdx, r8d)` and returns a
-/// pointer-sized `Result` in `rax`.
-#[cfg(all(target_arch = "x86_64", windows))]
+/// Windows `DirectXRenderer::draw` takes `(rcx, rdx, r8d)` or `(x0, x1, w2)`
+/// and returns a pointer-sized `Result` in `rax` or `x0`.
+#[cfg(windows)]
 mod abi {
    use std::sync::OnceLock;
 
@@ -213,14 +237,15 @@ mod abi {
       };
       // SAFETY: `a1` (`rdx`) is `&Scene`; `_guard` restores radii on exit.
       let _guard = unsafe { super::scale_scene_radii(a1) };
+      let _draw = super::NativeDraw::enter(a0);
       // SAFETY: forwarding Win64 register arguments to `orig`.
       unsafe { orig(a0, a1, a2, a3) }
    }
 }
 
 /// macOS `MetalRenderer::draw(&mut self, scene: &Scene)` takes `(x0, x1)`
-/// and returns `()`.
-#[cfg(all(arm64_desktop, target_os = "macos"))]
+/// or `(rdi, rsi)` and returns `()`.
+#[cfg(target_os = "macos")]
 mod abi {
    use std::sync::OnceLock;
 
@@ -238,8 +263,9 @@ mod abi {
       let Some(orig) = ORIG_DRAW.get().copied() else {
          return;
       };
-      // SAFETY: `a1` (`x1`) is `&Scene`; `_guard` restores radii on exit.
+      // SAFETY: `a1` is `&Scene`; `_guard` restores radii on exit.
       let _guard = unsafe { super::scale_scene_radii(a1) };
+      let _draw = super::NativeDraw::enter(a0);
       // SAFETY: forwarding `(renderer, scene)` to `orig`.
       unsafe { orig(a0, a1) };
    }
@@ -247,7 +273,7 @@ mod abi {
 
 #[cfg(any(x86_desktop, arm64_desktop))]
 pub(super) fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("mana_theme::scene_draw", || mana_theme::scene_draw(ix)) {
+   let found = match crate::located::SCENE_DRAW.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("desktop themes: radius hook disabled: {err}");
@@ -260,6 +286,7 @@ pub(super) fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>
    match unsafe { image.hook_entry(found.draw, abi::draw_detour as *const () as usize) } {
       Ok(trampoline) => {
          abi::set_orig(trampoline);
+         DRAW_HOOKED.store(true, std::sync::atomic::Ordering::Release);
          log::info!(
             "desktop themes: hooked renderer draw @ {:#x} for --radius-scale (quads +{:#x})",
             found.draw,

@@ -7,6 +7,7 @@ use std::{
    ffi::c_void,
    path::Path,
    str::FromStr,
+   sync::Arc,
 };
 
 use phoenix_hook::image::Image;
@@ -32,6 +33,7 @@ use crate::{
       StoreError,
    },
    update::{
+      LoaderUpdates,
       Slot,
       Update,
    },
@@ -41,8 +43,13 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountSlot {
    ComposerActions,
+   /// The account row at the foot of the channel list, ahead of Mute.
+   /// Desktop only.
+   AccountActions,
    HeaderActions,
    ServerList,
+   /// Beside the search bar in the GIF picker.
+   GifPicker,
 }
 
 #[derive(Clone, Debug)]
@@ -58,9 +65,51 @@ pub enum IconSpec {
 pub struct ButtonSpec {
    pub label:    String,
    pub icon:     Option<IconSpec>,
+   /// `Danger` draws an icon button in the theme's danger color.
+   pub style:    ButtonStyle,
    /// Drawn in the accent tint, like a toggle that is on.
    pub active:   bool,
    pub disabled: bool,
+   /// Rows the button opens as a dropdown instead of sending `press`, from the node's `toggle`
+   /// children. Only the GIF picker draws them.
+   pub menu:     Vec<MenuEntry>,
+}
+
+/// A row in a mounted button's dropdown, sending `toggled` to `tag` when pressed.
+#[derive(Clone, Debug)]
+pub struct MenuEntry {
+   pub label: String,
+   pub on:    bool,
+   pub tag:   u32,
+}
+
+/// A bar filled to `value` (0 to 1), with `start` and `end` under its ends.
+#[derive(Clone, Debug)]
+pub struct ProgressSpec {
+   pub value: f32,
+   pub start: String,
+   pub end:   String,
+}
+
+/// A button on a wasm plugin's user panel. A press reaches
+/// [`crate::wasm_button_pressed`] with its `id`.
+#[derive(Clone, Debug)]
+pub struct PanelButtonSpec {
+   pub id:     u64,
+   pub label:  String,
+   pub icon:   Option<IconSpec>,
+   pub active: bool,
+}
+
+/// A wasm plugin's panel above the account row, as the platform draws it.
+#[derive(Clone, Debug)]
+pub struct PanelSpec {
+   /// Drawn square before the title and subtitle.
+   pub image:    Option<String>,
+   pub title:    String,
+   pub subtitle: String,
+   pub progress: Option<ProgressSpec>,
+   pub buttons:  Vec<PanelButtonSpec>,
 }
 
 /// Why the platform could not do what a wasm plugin asked.
@@ -79,13 +128,34 @@ pub enum Tweak {
    KeepDmCalls,
    NoAfkMove,
    SaveAvatars,
+   FavoriteMedia,
    CollapseChannels,
+   /// Keeps the profile popout's role list drawn whole.
+   ExpandProfileRoles,
    StayAfterForward,
+   /// Stops F1 from opening Discord's help page.
+   NoF1,
+   /// Pressing a mention of a user Discord has not loaded fetches their profile.
+   OpenUnloadedUsers,
    NoHaptics,
    SpotifyKeepPlayingInVoice,
    SpotifyKeepActivityWhenIdle,
    UnlockStreamQuality,
+   /// Wheel scrolling in the message and DM lists goes GPUI's line height per
+   /// line, as Settings does, in place of a fixed 53/3 px. Linux only.
+   WheelLineHeight,
+   /// New and deleted messages appear and disappear without fading.
+   NoAnimationMessageFade,
+   /// The message hover bar shows this many quick reactions.
+   QuickReactions(u8),
+   /// Discord's own sounds play at this percentage of their volume.
+   SoundVolume(u8),
 }
+
+/// The name of [`Tweak::QuickReactions`] before its count, like
+/// `quick-reactions-5`.
+const QUICK_REACTIONS: &str = "quick-reactions-";
+const SOUND_VOLUME: &str = "sound-volume-";
 
 /// The names wasm plugins take tweaks by, in `tweaks.take`.
 impl FromStr for Tweak {
@@ -98,13 +168,25 @@ impl FromStr for Tweak {
          "keep-dm-calls" => Self::KeepDmCalls,
          "no-afk-move" => Self::NoAfkMove,
          "save-avatars" => Self::SaveAvatars,
+         "favorite-media" => Self::FavoriteMedia,
          "collapse-channels" => Self::CollapseChannels,
+         "expand-profile-roles" => Self::ExpandProfileRoles,
          "stay-after-forward" => Self::StayAfterForward,
+         "no-f1" => Self::NoF1,
+         "open-unloaded-users" => Self::OpenUnloadedUsers,
          "no-haptics" => Self::NoHaptics,
          "spotify-keep-playing-in-voice" => Self::SpotifyKeepPlayingInVoice,
          "spotify-keep-activity-when-idle" => Self::SpotifyKeepActivityWhenIdle,
          "unlock-stream-quality" => Self::UnlockStreamQuality,
-         _ => return Err(()),
+         "wheel-line-height" => Self::WheelLineHeight,
+         "no-animation-message-fade" => Self::NoAnimationMessageFade,
+         _ => {
+            if let Some(percent) = name.strip_prefix(SOUND_VOLUME) {
+               return percent.parse().map(Self::SoundVolume).map_err(drop);
+            }
+            let count = name.strip_prefix(QUICK_REACTIONS).ok_or(())?;
+            return count.parse().map(Self::QuickReactions).map_err(drop);
+         },
       })
    }
 }
@@ -186,10 +268,10 @@ pub struct WasmDecorator {
    pub title:      String,
 }
 
-/// A letter or digit key, `A`-`Z` or `0`-`9`, held with Ctrl or Alt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A GPUI key name held with Ctrl or Alt.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutSpec {
-   pub key:   u8,
+   pub key:   Arc<str>,
    pub ctrl:  bool,
    pub shift: bool,
    pub alt:   bool,
@@ -258,7 +340,7 @@ pub enum TextStyle {
    Muted,
    Heading,
    Label,
-   Code,
+   Code { highlight: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,17 +417,82 @@ pub struct ChoiceSpec {
    pub danger: bool,
 }
 
-/// A wasm plugin's row in the message long-press menu.
+impl ChoiceSpec {
+   /// A row without an icon.
+   #[must_use]
+   pub fn new(label: &str, danger: bool) -> Self {
+      Self {
+         label: label.to_owned(),
+         icon: None,
+         danger,
+      }
+   }
+}
+
+/// Which context menu a plugin's row belongs in. Every menu but the
+/// message one is Desktop only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuTarget {
+   /// The message menu, which every platform has.
+   Message,
+   /// A person, wherever one is right clicked.
+   User,
+   /// A channel in the server's channel list.
+   Channel,
+   /// A server in the server list.
+   Guild,
+}
+
+/// A wasm plugin's row in a context menu.
 #[derive(Clone, Debug)]
 pub struct WasmAction {
    pub id:          u64,
    pub plugin:      String,
    pub row:         ChoiceSpec,
    pub priority:    i32,
-   /// Shown only where [`crate::wasm_action_visible`] says so.
+   /// Shown only where [`crate::wasm_action_asked`] (or, for the other
+   /// menus, [`crate::wasm_menu_asked`]) answers `Some(true)`.
    pub conditional: bool,
    /// A submenu on Desktop.
    pub children:    Vec<ChoiceSpec>,
+   /// Which menu it sits in.
+   pub target:      MenuTarget,
+}
+
+/// A wasm plugin's row in the menu a GIF in the GIF picker opens.
+#[derive(Clone, Debug)]
+pub struct WasmGifAction {
+   pub id:     u64,
+   pub plugin: String,
+   pub row:    ChoiceSpec,
+}
+
+/// The GIF a picker menu row was pressed on.
+#[derive(Clone, Debug)]
+pub struct PickedGif {
+   /// What sending it posts, like a Tenor page.
+   pub url:    String,
+   /// The animated picture the picker draws, when the platform saw it drawn.
+   pub src:    Option<String>,
+   pub width:  u32,
+   pub height: u32,
+}
+
+/// A row in the message box's `:` autocomplete.
+#[derive(Clone, Debug)]
+pub struct Completion {
+   /// What the text after `:` matches by prefix, like `jolly`.
+   pub name:   String,
+   /// What picking it puts in the message box, like `:jolly:`.
+   pub insert: String,
+}
+
+/// A wasm plugin's rows in the message box's `:` autocomplete.
+#[derive(Clone, Debug)]
+pub struct WasmCompletions {
+   pub id:     u64,
+   pub plugin: String,
+   pub rows:   Vec<Completion>,
 }
 
 /// Why a theme or font change did not happen.
@@ -386,6 +533,13 @@ pub enum Gesture {
    Edit,
 }
 
+/// Keyboard state captured before dispatching a desktop double click.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TapModifiers {
+   pub ctrl:  bool,
+   pub shift: bool,
+}
+
 /// What a phone draws in place of gg sans.
 #[derive(Clone, Copy, Debug)]
 pub enum Face {
@@ -415,6 +569,42 @@ pub enum Notice<'a> {
    UpdateAvailable(&'a Update),
    /// Plugins updated in place.
    PluginsUpdated(&'a [String]),
+}
+
+/// A picture on a plugin's banner, like an avatar or a server icon.
+#[derive(Clone, Copy, Debug)]
+pub struct BannerPicture<'a> {
+   /// An `https` URL the plugin may load images from.
+   pub url:   &'a str,
+   /// A circle, else a square with rounded corners.
+   pub round: bool,
+}
+
+/// Why the platform could not register a wasm slash command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandRefusal {
+   NotOnThisPlatform,
+   Taken,
+}
+
+/// A wasm plugin's registered slash command.
+#[derive(Clone, Debug)]
+pub struct WasmCommand {
+   pub id:          u64,
+   pub name:        String,
+   pub description: String,
+   pub icon:        Option<IconSpec>,
+   pub plugin:      String,
+   /// What `declare` declared, or `None` for a `register`ed command, which
+   /// takes the text typed after its name.
+   pub parameters:  Option<Vec<crate::arguments::Parameter>>,
+}
+
+/// What a wasm slash command left to do once its reply was shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandOutcome {
+   Nothing,
+   Send(String),
 }
 
 pub trait Platform: Sync {
@@ -481,6 +671,9 @@ pub trait Platform: Sync {
    /// saved choices yet.
    fn started(&self, first_run: bool, plugins: &[String]);
 
+   /// A plugin was turned on or off, installed, or removed after the start.
+   fn plugins_changed(&self) {}
+
    /// Redraws the settings pages, after what they show changed.
    fn refresh(&self);
 
@@ -492,16 +685,30 @@ pub trait Platform: Sync {
    fn notify(&self, notice: Notice<'_>);
 
    /// Shows plugin `plugin`'s banner, closing it after a few seconds unless
-   /// `sticky`.
-   fn banner(&self, _plugin: &str, _title: &str, _body: Option<&str>, _sticky: bool) {}
-
-   /// Whether the site's loader updates this install, so site plugins wait
-   /// for it.
-   fn updates_loader(&self) -> bool {
-      false
+   /// `sticky`, with `picture` on its left where the platform draws one.
+   fn banner(
+      &self,
+      _plugin: &str,
+      _title: &str,
+      _body: Option<&str>,
+      _sticky: bool,
+      _picture: Option<BannerPicture<'_>>,
+   ) {
    }
 
-   /// How the user gets a newer loader when [`Self::updates_loader`] is false.
+   /// The Discord build this runs in, as `web/discord.json` and the site's
+   /// `discord_loaders` name it, when the platform reads one.
+   fn discord_build(&self) -> Option<String> {
+      None
+   }
+
+   /// What replaces the running loader with the site's newer one.
+   fn loader_updates(&self) -> LoaderUpdates {
+      LoaderUpdates::ByHand
+   }
+
+   /// How the user gets a newer loader when [`Self::loader_updates`] is
+   /// [`LoaderUpdates::ByHand`].
    fn loader_update_hint(&self) -> &'static str {
       "restart Sunbird to update"
    }
@@ -527,7 +734,7 @@ pub trait Platform: Sync {
    }
 
    /// Adds or replaces the wasm button `id` in `slot`. A press reaches
-   /// [`crate::wasm::pressed`].
+   /// [`crate::wasm_button_pressed`].
    fn mount_button(
       &self,
       _plugin: &str,
@@ -543,6 +750,14 @@ pub trait Platform: Sync {
 
    fn unmount(&self, _id: u64) {}
 
+   /// Draws the picture at `url`, an `http(s)` URL the plugin may load, in
+   /// place of server folder `folder`'s icons as picture `id`, until
+   /// [`Self::unmount`] takes `id` down. The latest picture for a folder
+   /// shows.
+   fn set_folder_icon(&self, _id: u64, _folder: u64, _url: &str) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Takes `shortcut` from Discord as wasm shortcut `id`. A press reaches
    /// [`crate::wasm_button_pressed`].
    fn add_shortcut(&self, _id: u64, _shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
@@ -550,6 +765,17 @@ pub trait Platform: Sync {
    }
 
    fn remove_shortcut(&self, _id: u64) {}
+
+   /// Whether this platform can draw wasm user panels now.
+   fn user_panels(&self) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Draws wasm user panel `id` as `panel`, adding it the first time, or
+   /// hides it with `None`.
+   fn show_user_panel(&self, _id: u64, _panel: Option<&PanelSpec>) {}
+
+   fn remove_user_panel(&self, _id: u64) {}
 
    /// Opens wasm page `id`. What the user does there reaches
    /// [`crate::wasm_page_event`].
@@ -569,6 +795,13 @@ pub trait Platform: Sync {
    fn insert_composer(&self, _text: &str) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
+
+   /// Registers a wasm plugin's slash command with the platform's `/` list.
+   fn command_added(&self, _command: &WasmCommand) -> Result<(), CommandRefusal> {
+      Err(CommandRefusal::NotOnThisPlatform)
+   }
+
+   fn command_removed(&self, _id: u64) {}
 
    fn copy(&self, _text: &str) -> Result<(), UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
@@ -632,6 +865,30 @@ pub trait Platform: Sync {
       Err(LookError::NotOnThisPlatform)
    }
 
+   /// What a native library's `query` asks the platform, like a locator's
+   /// result as JSON. `None` for what the platform doesn't know.
+   fn native_query(&self, _what: &str) -> Option<String> {
+      None
+   }
+
+   /// Asks every visible window for a frame, for a native library drawing
+   /// something that moves.
+   fn request_frames(&self) {}
+
+   /// Keeps visible windows presenting on every display refresh (turning off
+   /// GPUI's damage tracking, hooking `Window::present`, and running a frame
+   /// pump) while `on`, or puts things back when `!on`. Returns whether this
+   /// build supports it.
+   fn animate_frames(&self, _on: bool) -> bool {
+      false
+   }
+
+   /// From inside a window's draw: asks for that window to present again once
+   /// `Window::present` finishes, without re-laying out its UI. When
+   /// `pace_with_display`, Wayland chains the next frame on the compositor's
+   /// frame callback instead of waiting for a timer.
+   fn present_again(&self, _pace_with_display: bool) {}
+
    /// Shows a picker of `options`, or with `message` a dialog, and waits for
    /// the index picked, `None` when dismissed. Blocks, so call it off
    /// Discord's UI threads.
@@ -644,9 +901,26 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
-   fn action_added(&self, _action: &WasmAction) {}
+   fn action_added(&self, _action: &WasmAction) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
 
    fn action_removed(&self, _action: &WasmAction) {}
+
+   /// Adds `action` to the GIF picker's menu. Pressing it reaches
+   /// [`crate::wasm_gif_press`].
+   fn gif_action_added(&self, _action: &WasmGifAction) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn gif_action_removed(&self, _action: &WasmGifAction) {}
+
+   /// Adds `completions` to the message box's `:` autocomplete.
+   fn completions_added(&self, _completions: WasmCompletions) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn completions_removed(&self, _id: u64) {}
 
    fn decorator_added(&self, _decorator: &WasmDecorator) {}
 

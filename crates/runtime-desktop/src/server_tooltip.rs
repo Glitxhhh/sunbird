@@ -2,10 +2,11 @@
 //! (`phoenix.ui.addServerTooltip`).
 //!
 //! The detour on what draws the bottom of the tooltip, the voice channels and
-//! streams that [`server_tooltip::tooltip`] finds, puts the plugins' rows
-//! under it, or alone where the server has none. Each row is its pieces side
-//! by side: icons or colored text. Plugins render on a worker thread and what
-//! they return is kept per server, so the tooltip never waits on them.
+//! streams that [`phoenix_sigs::locate::server_tooltip::tooltip`] finds, puts
+//! the plugins' rows under it, or alone where the server has none. Each row is
+//! its pieces side by side: icons or colored text. Plugins render on a worker
+//! thread and what they return is kept per server, so the tooltip never waits
+//! on them.
 
 use std::{
    collections::HashMap,
@@ -29,13 +30,9 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::server_tooltip;
 
 use crate::{
-   accessories::{
-      RenderedAccessory,
-      invalidate_discord_windows,
-   },
+   accessories::RenderedAccessory,
    cache::{
       BoundedCache,
       batch,
@@ -74,7 +71,7 @@ static ORIGINAL: OnceLock<RenderFn> = OnceLock::new();
 static GUILD_FIELD: AtomicIsize = AtomicIsize::new(0);
 /// How many plugins add rows.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-/// The server whose tooltip was drawn last, the only one a change redraws.
+/// The last tooltip's server id, or 0 before any tooltip draws.
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 /// When each server's tooltip drew, from [`now_ms`].
 ///
@@ -112,9 +109,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    }
    // Without it, plugins' icons show as their text.
-   gpui::locate_svg(image);
-   let found = match crate::located::get("server_tooltip::tooltip", || server_tooltip::tooltip(ix))
-   {
+   gpui::locate_svg(ix);
+   let found = match crate::located::SERVER_TOOLTIP.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("server tooltip: {err}");
@@ -157,7 +153,9 @@ pub fn redecorate(guild: Option<u64>) {
          if let Ok(mut cache) = CACHE.write() {
             cache.remove(guild);
          }
-         invalidate_discord_windows();
+         if shown() == Some(guild) {
+            invalidate(guild);
+         }
       },
       None => clear_cache(),
    }
@@ -232,7 +230,24 @@ pub fn clear_cache() {
       GENERATION.fetch_add(1, Ordering::AcqRel);
       cache.clear();
    }
-   invalidate_discord_windows();
+   if let Some(guild) = shown() {
+      invalidate(guild);
+   }
+}
+
+fn shown() -> Option<u64> {
+   let guild = SHOWN.load(Ordering::Acquire);
+   (guild != 0).then_some(guild)
+}
+
+fn invalidate(guild: u64) {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::ServerTooltip(guild)]);
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   {
+      let _ = guild;
+      crate::accessories::invalidate_discord_windows();
+   }
 }
 
 /// Keeps what `update(guild)` rendered at `generation`.
@@ -257,8 +272,8 @@ fn store(guild: u64, rows: Rows, generation: u64, seen: Option<u64>) {
       cache.insert(guild, Entry::Ready(rows));
       !same
    });
-   if changed && SHOWN.load(Ordering::Acquire) == guild {
-      invalidate_discord_windows();
+   if changed && shown() == Some(guild) {
+      invalidate(guild);
    }
 }
 
@@ -365,7 +380,7 @@ extern "C" fn render(
    let original = *ORIGINAL.wait();
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
    let returned = unsafe { original(out, this, window, cx) };
-   if !active() || this.is_null() {
+   if this.is_null() {
       return returned;
    }
    // SAFETY: the tooltip's `self` keeps the server's id at the decoded field.
@@ -378,8 +393,14 @@ extern "C" fn render(
    if guild < MIN_SNOWFLAKE {
       return returned;
    }
-   drawn(guild);
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   // SAFETY: the tooltip receives the live Window during GPUI rendering.
+   unsafe { crate::redraw::capture(crate::redraw::Target::ServerTooltip(guild), window) };
    let opened = SHOWN.swap(guild, Ordering::AcqRel) != guild;
+   if !active() {
+      return returned;
+   }
+   drawn(guild);
    if let Some(rows) = lookup(guild, opened) {
       // The render draws the voice channels and streams under the line, and
       // nothing for a server without any: an element's first word is a

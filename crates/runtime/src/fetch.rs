@@ -1,8 +1,8 @@
 //! HTTP through the platform's own stack, so requests follow the system's
 //! certificates, proxy and VPN, and phoenix ships no TLS code.
 
-/// Plugin bundles are a few hundred KiB, so anything far larger is a wrong URL.
-pub const LIMIT: usize = 8 << 20;
+/// Loaders run 11 to 25 MB, so anything far larger is a wrong URL.
+pub const LIMIT: usize = 64 << 20;
 pub const TIMEOUT_MS: i32 = 15_000;
 
 #[derive(Debug, flub::Error)]
@@ -132,7 +132,7 @@ fn origin(url: &str) -> String {
 }
 
 /// `location` read against `base`, per RFC 3986's reference forms.
-fn resolve(base: &str, location: &str) -> String {
+pub(crate) fn resolve(base: &str, location: &str) -> String {
    if location.starts_with("http://") || location.starts_with("https://") {
       return location.to_owned();
    }

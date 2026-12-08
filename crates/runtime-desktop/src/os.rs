@@ -15,9 +15,26 @@ pub trait DesktopOs {
    /// state keeps the token a forced update has to carry, 0 when not found.
    fn force_redraw(validation_offset: usize);
 
+   /// Asks every visible GPUI window for a frame, which presents its last
+   /// scene again when it set `needs_present`, for animated native plugins.
+   /// Where views can't be left alone, as on Windows, they re-render too.
+   fn request_frames() {
+      Self::force_redraw(0);
+   }
+
+   /// From inside a window's present: asks for that window's next frame as
+   /// soon as the compositor shows this one, so animated content keeps pace
+   /// with the display rather than with a timer. Only Wayland, where GPUI
+   /// waits on the compositor between frames, needs it.
+   #[cfg_attr(
+      not(all(x86_desktop, target_os = "linux")),
+      expect(dead_code, reason = "only x86 Linux frames chain on Wayland")
+   )]
+   fn frame_again() {}
+
    /// The calling thread's id as the OS and debuggers show it.
    #[cfg_attr(
-      not(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), target_os = "macos")),
+      not(any(x86_desktop, target_os = "macos", windows)),
       expect(dead_code, reason = "phoenix.native.hook, its one reader, has no arm64 Linux stub")
    )]
    fn current_thread_id() -> u32;
@@ -35,6 +52,16 @@ pub trait DesktopOs {
 
    /// Whether the primary mouse button is down right now, where the OS says.
    fn primary_held() -> Option<bool>;
+
+   /// Called on the UI thread before a double click reaches plugins.
+   fn tap_modifiers() -> phoenix_runtime::TapModifiers;
+
+   /// Whether a visible Discord window has stopped answering, where the OS
+   /// can tell.
+   // ponytail: Windows only; Linux and macOS have no cheap hung-window query.
+   fn hung() -> bool {
+      false
+   }
 }
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
@@ -70,6 +97,7 @@ mod windows {
       fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
       fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
       fn InvalidateRect(hwnd: isize, rect: *const c_void, erase: i32) -> i32;
+      fn IsHungAppWindow(hwnd: isize) -> i32;
    }
 
    #[repr(C)]
@@ -90,12 +118,20 @@ mod windows {
    #[link(name = "user32")]
    unsafe extern "system" {
       fn GetAsyncKeyState(key: i32) -> i16;
+      fn GetKeyState(key: i32) -> i16;
       fn GetSystemMetrics(index: i32) -> i32;
    }
 
    pub struct Windows;
 
    impl DesktopOs for Windows {
+      fn tap_modifiers() -> phoenix_runtime::TapModifiers {
+         // SAFETY: valid virtual keys, queried on the thread processing the
+         // click.
+         let (ctrl, shift) = unsafe { (GetKeyState(0x11) < 0, GetKeyState(0x10) < 0) };
+         phoenix_runtime::TapModifiers { ctrl, shift }
+      }
+
       fn install(_image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {}
 
       fn force_redraw(validation_offset: usize) {
@@ -110,7 +146,7 @@ mod windows {
       }
 
       fn image_base(image: &Image<'_>) -> usize {
-         image.pdata.map_or(0, |(base, ..)| base)
+         image.pdata.map_or(0, |pdata| pdata.image_base)
       }
 
       fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
@@ -144,6 +180,29 @@ mod windows {
          let state = unsafe { GetAsyncKeyState(if swapped { 0x02 } else { 0x01 }) };
          Some(state < 0)
       }
+
+      fn hung() -> bool {
+         let mut found = (std::process::id(), false);
+         // SAFETY: `hung_window` reads and writes `found` only during this
+         // call.
+         unsafe { EnumWindows(hung_window, (&raw mut found).addr().cast_signed()) };
+         found.1
+      }
+   }
+
+   /// Sets the flag in `lparam`'s `(pid, hung)` when `hwnd` is one of that
+   /// process's visible windows and has stopped answering.
+   unsafe extern "system" fn hung_window(hwnd: isize, lparam: isize) -> i32 {
+      // SAFETY: `lparam` is the `(pid, hung)` `hung` passed.
+      let found = unsafe { &mut *(lparam as *mut (u32, bool)) };
+      let mut pid = 0u32;
+      // SAFETY: Win32 queries on a window handle EnumWindows passed.
+      let hung = unsafe {
+         GetWindowThreadProcessId(hwnd, &raw mut pid);
+         pid == found.0 && IsWindowVisible(hwnd) != 0 && IsHungAppWindow(hwnd) != 0
+      };
+      found.1 |= hung;
+      i32::from(!hung)
    }
 
    /// Posts GPUI's forced update with its validated window token to each of
@@ -197,6 +256,7 @@ mod windows {
 #[cfg(target_os = "linux")]
 mod linux {
    use std::{
+      cell::Cell,
       ffi::{
          CStr,
          c_char,
@@ -223,7 +283,6 @@ mod linux {
       image::Image,
       x86,
    };
-   use phoenix_sigs::desktop;
 
    use super::DesktopOs;
 
@@ -263,13 +322,20 @@ mod linux {
    static EPOCH: OnceLock<Instant> = OnceLock::new();
    static FORCE_UNTIL: AtomicU64 = AtomicU64::new(0);
 
+   thread_local! {
+      /// Set by [`DesktopOs::frame_again`] during the frame running on this
+      /// thread.
+      static AGAIN_WANTED: Cell<bool> = const { Cell::new(false) };
+   }
+
    fn now_ms() -> u64 {
       u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
    }
 
    /// Runs on GPUI's main thread for every frame of every window. While a
    /// forced redraw is due it sets the window's `force_render`, which
-   /// re-renders every view, cached ones included.
+   /// re-renders every view, cached ones included. A frame that called
+   /// [`DesktopOs::frame_again`] leaves its window wanting the next one.
    unsafe fn frame_detour(window: *const usize, requested: usize, b: usize, c: usize) -> usize {
       let Some(frame) = FRAME.get() else {
          return 0;
@@ -287,8 +353,18 @@ mod linux {
          ping,
          requested: requested_cell,
       });
+      let outer = AGAIN_WANTED.replace(false);
       // SAFETY: forwards `frame`'s own arguments.
-      unsafe { (frame.orig)(window, requested, b, c) }
+      let result = unsafe { (frame.orig)(window, requested, b, c) };
+      if AGAIN_WANTED.replace(outer) {
+         // SAFETY: `remember` keeps `status` alive, and GPUI only moves it
+         // on this thread, between frames.
+         let status = unsafe { AtomicU8::from_ptr((status + RC_VALUE) as *mut u8) };
+         // In flight means this frame was committed, so the compositor's
+         // frame callback comes and GPUI draws again right then.
+         let _ = status.compare_exchange(IN_FLIGHT, AGAIN, Ordering::AcqRel, Ordering::Acquire);
+      }
+      result
    }
 
    fn remember(window: Window) {
@@ -343,12 +419,10 @@ mod linux {
 
    /// Builds clip pipelines without `vapostproc`, whose frames fail on some VA
    /// drivers and freeze the clip.
-   fn skip_va_scaler(image: &Image<'static>) {
-      let skip = if crate::X86_CODE {
-         desktop::va_scaler_lookup(image)
-      } else {
-         phoenix_sigs::macos::va_scaler_lookup(image)
-      };
+   fn skip_va_scaler(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let skip = crate::located::get("locate::video::va_scaler", || {
+         phoenix_sigs::locate::video::va_scaler(ix)
+      });
       let skip = match skip {
          Ok(skip) => skip,
          Err(err) => {
@@ -358,8 +432,8 @@ mod linux {
       };
       // SAFETY: rewrites one branch to its unconditional form, from `prepare`
       // before Discord's threads run.
-      match unsafe { image.write_code(skip.at, &skip.patch[..skip.len]) } {
-         Ok(()) => log::info!("desktop video: skipping vapostproc @ {:#x}", skip.at),
+      match unsafe { image.write_code(skip.site, &skip.patched[..skip.len]) } {
+         Ok(()) => log::info!("desktop video: skipping vapostproc @ {:#x}", skip.site),
          Err(err) => log::warn!("desktop video: {err}"),
       }
    }
@@ -570,9 +644,7 @@ mod linux {
    }
 
    fn install_primary_display(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-      let found = crate::located::get("locate::linux_primary_display", || {
-         phoenix_sigs::locate::linux_primary_display(ix)
-      });
+      let found = crate::located::PRIMARY_DISPLAY.get(ix);
       let found = match found {
          Ok(found) => found,
          Err(err) => {
@@ -619,14 +691,16 @@ mod linux {
    pub struct Linux;
 
    impl DesktopOs for Linux {
+      fn tap_modifiers() -> phoenix_runtime::TapModifiers {
+         crate::shortcuts::linux::tap_modifiers()
+      }
+
       fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-         skip_va_scaler(image);
+         skip_va_scaler(image, ix);
          allow_avdec_h264(image, ix);
          offer_system_frames();
          install_primary_display(image, ix);
-         let found = crate::located::get("locate::wayland_frame", || {
-            phoenix_sigs::locate::wayland_frame(ix)
-         });
+         let found = crate::located::WAYLAND_FRAME.get(ix);
          let found = match found {
             Ok(found) => found,
             Err(err) => {
@@ -656,10 +730,14 @@ mod linux {
       }
 
       fn force_redraw(_validation_offset: usize) {
+         FORCE_UNTIL.store(now_ms() + FORCE_MS, Ordering::Release);
+         Self::request_frames();
+      }
+
+      fn request_frames() {
          let Some(frame) = FRAME.get() else {
             return;
          };
-         FORCE_UNTIL.store(now_ms() + FORCE_MS, Ordering::Release);
          let windows = WINDOWS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -667,6 +745,10 @@ mod linux {
          for window in windows {
             request_frame(frame, window);
          }
+      }
+
+      fn frame_again() {
+         AGAIN_WANTED.set(true);
       }
 
       fn current_thread_id() -> u32 {
@@ -721,14 +803,32 @@ mod macos {
 
    pub struct Macos;
 
+   #[link(name = "CoreGraphics", kind = "framework")]
+   unsafe extern "C" {
+      fn CGEventSourceFlagsState(state: i32) -> u64;
+   }
+
    impl DesktopOs for Macos {
+      fn tap_modifiers() -> phoenix_runtime::TapModifiers {
+         // SAFETY: 1 is kCGEventSourceStateCombinedSessionState, with no
+         // pointer arguments.
+         let flags = unsafe { CGEventSourceFlagsState(1) };
+         phoenix_runtime::TapModifiers {
+            // Control-click opens the native context menu on macOS.
+            ctrl:  flags & (1 << 20) != 0,
+            shift: flags & (1 << 17) != 0,
+         }
+      }
+
       /// Points Discord's relaunch after an update at the launcher in
       /// `$SUNBIRD`, set by the copy's Info.plist, since the updated bundle is
       /// signed by Discord again and ignores the loader.
-      fn install(image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {
+      fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          const SCRIPT: &[u8] = br#"while kill -0 $0 2>&-;do sleep .2;done;/usr/bin/open -n "${SUNBIRD:-$1}";rm -rf "$2""#;
 
-         let at = match phoenix_sigs::macos::relaunch_script(image) {
+         let at = match crate::located::get("macos::relaunch_script", || {
+            phoenix_sigs::locate::macos::relaunch_script(ix)
+         }) {
             Ok(at) => at,
             Err(err) => {
                log::warn!("relaunch: {err}, an update restarts without Sunbird");
@@ -736,7 +836,7 @@ mod macos {
             },
          };
          let mut script = SCRIPT.to_vec();
-         script.resize(phoenix_sigs::macos::RELAUNCH_SCRIPT.len(), b' ');
+         script.resize(phoenix_sigs::locate::macos::RELAUNCH_SCRIPT.len(), b' ');
          // SAFETY: a string no thread reads while the loader's constructor
          // runs, replaced by one of the same length.
          match unsafe { image.write_code(at, &script) } {

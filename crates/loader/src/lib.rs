@@ -100,6 +100,7 @@ extern "C" fn init() {
    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "linux")))]
    {
       logging();
+      phoenix_runtime::native::load_early(&home());
       run();
    }
 }
@@ -110,6 +111,10 @@ extern "C" fn init() {
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn desktop() {
    logging();
+   #[cfg(windows)]
+   windows::name_timezone();
+   #[cfg(target_os = "linux")]
+   linux::name_timezone();
    if env::var_os("SUNBIRD_GATE_ONLY").is_some() {
       let gate_only = || phoenix_runtime_desktop::open_gate_only(&home());
       match panic::catch_unwind(AssertUnwindSafe(gate_only)) {
@@ -127,6 +132,7 @@ fn desktop() {
       Ok(Err(err)) => log::error!("phoenix could not hook Discord: {err}"),
       Err(_) => log::error!("phoenix panicked while hooking Discord"),
    }
+   phoenix_runtime::native::load_early(&home());
    log::info!("hooked Discord in {:?}", started.elapsed());
    let _ = std::thread::Builder::new()
       .name("sunbird-init".to_owned())
@@ -136,7 +142,19 @@ fn desktop() {
 fn run() {
    // Unwinding out of a constructor aborts the host, so a bug here costs
    // plugins, not the app.
-   match panic::catch_unwind(AssertUnwindSafe(|| start(home(), bundled()))) {
+   match panic::catch_unwind(AssertUnwindSafe(|| {
+      let home = home();
+      #[cfg(target_os = "android")]
+      let plugins = unix::read_bundle(&home).map_err(|err| Error::PluginSetup(err.to_string()))?;
+      #[cfg(all(unix, not(target_os = "android")))]
+      let plugins = unix::read_bundle(&home).unwrap_or_else(|err| {
+         log::error!("plugin bundle: {err}");
+         Vec::new()
+      });
+      #[cfg(not(unix))]
+      let plugins = Vec::new();
+      start(home, plugins)
+   })) {
       Ok(Ok(started)) => {
          log::info!(
             "phoenix started on {} ({}), plugins: {:?}",
@@ -240,32 +258,10 @@ fn home() -> PathBuf {
    {
       // Sits directly under `%LOCALAPPDATA%\DiscordPhoenix\sunbird` so its
       // parent matches Phoenix's `store/<account>/cache.sqlite` root.
-      let base = env::var_os("LOCALAPPDATA").map_or_else(env::temp_dir, PathBuf::from);
+      let base = env::var_os("LOCALAPPDATA")
+         .filter(|dir| !dir.is_empty())
+         .map_or_else(env::temp_dir, PathBuf::from);
       base.join("DiscordPhoenix").join("sunbird")
-   }
-}
-
-#[cfg_attr(
-   not(unix),
-   allow(
-      clippy::missing_const_for_fn,
-      reason = "only the unix body reads a bundle"
-   )
-)]
-fn bundled() -> Vec<Plugin> {
-   #[cfg(unix)]
-   {
-      match unix::read_bundle() {
-         Ok(plugins) => plugins,
-         Err(err) => {
-            log::error!("plugin bundle: {err}");
-            Vec::new()
-         },
-      }
-   }
-   #[cfg(not(unix))]
-   {
-      Vec::new()
    }
 }
 
@@ -328,7 +324,9 @@ mod unix {
    /// libraries straight out of the APK, so `dladdr` names
    /// `<apk>!/lib/<abi>/...` and the bundle is a stored entry in the same
    /// split.
-   pub fn read_bundle() -> misstep::Result<Vec<Plugin>> {
+   pub fn read_bundle(home: &Path) -> misstep::Result<Vec<Plugin>> {
+      #[cfg(not(target_os = "android"))]
+      let _ = home;
       let Some(path) = library_path() else {
          return Ok(Vec::new());
       };
@@ -353,8 +351,14 @@ mod unix {
             Err(err) => return Err(err.into()),
          }
       };
-      let plugins = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)?;
-      plugins
+      #[cfg(target_os = "android")]
+      if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[') {
+         let selected = serde_json::from_slice(&bytes)?;
+         phoenix_runtime::initial_plugins::prepare(home, selected, Vec::new())?;
+         return Ok(Vec::new());
+      }
+      let sources = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)?;
+      let plugins = sources
          .into_iter()
          .map(|(key, text)| {
             Ok(match key.strip_suffix(WASM_SUFFIX) {
@@ -372,7 +376,73 @@ mod unix {
                },
             })
          })
-         .collect()
+         .collect::<misstep::Result<Vec<_>>>()?;
+      #[cfg(target_os = "android")]
+      {
+         phoenix_runtime::initial_plugins::prepare(home, Vec::new(), plugins)?;
+         Ok(Vec::new())
+      }
+      #[cfg(not(target_os = "android"))]
+      Ok(plugins)
+   }
+}
+
+#[cfg(windows)]
+mod windows {
+   use std::env;
+
+   /// `DYNAMIC_TIME_ZONE_INFORMATION`.
+   #[repr(C)]
+   struct ZoneInfo {
+      bias:          i32,
+      standard_name: [u16; 32],
+      standard_date: [u16; 8],
+      standard_bias: i32,
+      daylight_name: [u16; 32],
+      daylight_date: [u16; 8],
+      daylight_bias: i32,
+      key_name:      [u16; 128],
+      dst_disabled:  u8,
+   }
+
+   #[link(name = "kernel32")]
+   unsafe extern "system" {
+      fn GetDynamicTimeZoneInformation(info: *mut ZoneInfo) -> u32;
+   }
+
+   /// Zones Windows' ICU has no IANA name for on 26100, so Discord's clock
+   /// falls back to UTC.
+   const UNNAMED: &[(&str, &str)] = &[
+      ("Alberta Standard Time", "America/Edmonton"),
+      ("British Columbia Standard Time", "America/Vancouver"),
+      ("Kamchatka Standard Time", "Asia/Kamchatka"),
+      ("Manitoba Standard Time", "America/Winnipeg"),
+      ("Mid-Atlantic Standard Time", "Etc/GMT+2"),
+   ];
+
+   /// Sets `TZ`, which Discord's clock reads first, for an [`UNNAMED`] zone.
+   pub fn name_timezone() {
+      const INVALID: u32 = u32::MAX;
+      if env::var_os("TZ").is_some() {
+         return;
+      }
+      let mut info = std::mem::MaybeUninit::<ZoneInfo>::zeroed();
+      // SAFETY: `info` is a writable `DYNAMIC_TIME_ZONE_INFORMATION`.
+      if unsafe { GetDynamicTimeZoneInformation(info.as_mut_ptr()) } == INVALID {
+         log::warn!("timezone: {}", std::io::Error::last_os_error());
+         return;
+      }
+      // SAFETY: zeroed is a valid `ZoneInfo`, and the call succeeded.
+      let key = unsafe { info.assume_init() }.key_name;
+      let len = key.iter().position(|&unit| unit == 0).unwrap_or(key.len());
+      let key = String::from_utf16_lossy(&key[..len]);
+      let Some(&(_, name)) = UNNAMED.iter().find(|(windows, _)| *windows == key) else {
+         return;
+      };
+      // SAFETY: runs from the APC on Discord's main thread before its entry
+      // point, so nothing reads the environment concurrently.
+      unsafe { env::set_var("TZ", name) };
+      log::info!("timezone: {key} is {name}");
    }
 }
 
@@ -385,20 +455,55 @@ mod linux {
       path::Path,
    };
 
-   /// The Linux client's executable. `AppRun` is a shell script, so the
-   /// preload reaches it and every process it starts.
-   const CLIENT: &str = "discord-phoenix";
-
    /// Whether this process is the client. If so, takes this library out of
    /// `LD_PRELOAD` so the client's children (`discord_media`, the CEF helper,
    /// `xdg-open`) never load it.
    pub fn claim() -> bool {
-      let client = std::fs::read_link("/proc/self/exe")
-         .is_ok_and(|exe| exe.file_name() == Some(OsStr::new(CLIENT)));
+      // `AppRun` is a shell script, so the preload reaches it and every
+      // process it starts.
+      let client = std::fs::read_link("/proc/self/exe").is_ok_and(|exe| {
+         phoenix_sigs::CLIENTS
+            .iter()
+            .any(|name| exe.file_name() == Some(OsStr::new(name)))
+      });
       if client && let Some(path) = super::unix::library_path() {
          unpreload(Path::new(OsStr::from_bytes(path.to_bytes())));
       }
       client
+   }
+
+   /// Sets `TZ` from `/etc/localtime`'s resolved path. Discord's clock names
+   /// the zone from the link's own target, which sandboxes like appimage-run
+   /// point at `/.host-etc/localtime`, so it fell back to UTC.
+   pub fn name_timezone() {
+      const LOCALTIME: &str = "/etc/localtime";
+      const ZONEINFO: &str = "zoneinfo/";
+      if env::var_os("TZ").is_some()
+         || std::fs::read_link(LOCALTIME)
+            .is_ok_and(|target| target.to_string_lossy().contains(ZONEINFO))
+      {
+         return;
+      }
+      let resolved = match std::fs::canonicalize(LOCALTIME) {
+         Ok(resolved) => resolved,
+         Err(err) => {
+            log::warn!("timezone: {LOCALTIME}: {err}");
+            return;
+         },
+      };
+      let resolved = resolved.to_string_lossy();
+      let Some(name) = resolved
+         .rfind(ZONEINFO)
+         .map(|at| &resolved[at + ZONEINFO.len()..])
+         .filter(|name| !name.is_empty())
+      else {
+         log::warn!("timezone: {LOCALTIME} resolves to {resolved}, which names no zone");
+         return;
+      };
+      // SAFETY: constructors run before `main`, while the loader is the only
+      // thread.
+      unsafe { env::set_var("TZ", name) };
+      log::info!("timezone: {name}");
    }
 
    fn unpreload(ours: &Path) {
@@ -434,17 +539,17 @@ mod macos {
       path::Path,
    };
 
-   /// macOS Phoenix's executable, `Discord.app/Contents/MacOS/Discord`. The
-   /// Electron client's has the same name, and its registry walk then fails.
-   const CLIENT: &str = "Discord";
-
    /// Whether this process is the client, after its re-exec. If so, takes
    /// this library out of `DYLD_INSERT_LIBRARIES` so the client's children
    /// (the CEF helpers, `osascript`) never load it. dyld kills an arm64e
    /// child that is handed this arm64 library when SIP is off.
    pub fn claim() -> bool {
       let client = env::current_exe().is_ok_and(|exe| {
-         exe.file_name() == Some(OsStr::new(CLIENT))
+         // The Electron client's executable is also `Discord`, and its
+         // registry walk then fails.
+         phoenix_sigs::CLIENTS
+            .iter()
+            .any(|name| exe.file_name() == Some(OsStr::new(name)))
             && exe
                .parent()
                .is_some_and(|dir| dir.ends_with("Contents/MacOS"))

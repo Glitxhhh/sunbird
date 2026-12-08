@@ -985,14 +985,26 @@ declare namespace Phoenix {
         default?: string;
         onChange?(value: string): void;
       })
+    /// Any number of options from a fixed list, read in the order they're listed. Defaults to none.
+    | (SpecBase & {
+        type: "multiselect";
+        options: readonly { value: string; label?: string }[];
+        default?: readonly string[];
+        onChange?(value: string[]): void;
+      })
     | (SpecBase & { type: "number"; default?: number; onChange?(value: number): void })
-    | (SpecBase & { type: "button"; onPress(): void });
+    | (SpecBase & { type: "button"; onPress(): void })
+    /// Read-only text in the plugin's settings. A danger notice is visually emphasized on desktop
+    /// and mobile.
+    | (SpecBase & { type: "notice"; variant?: "danger" });
 
-  /// The value a setting reads as. Buttons have none.
+  /// The value a setting reads as. Buttons and notices have none.
   type SettingValue<S> = S extends { type: "switch" }
     ? boolean
     : S extends { type: "select"; options: readonly { value: infer V }[] }
       ? V
+      : S extends { type: "multiselect"; options: readonly { value: infer V }[] }
+      ? V[]
       : S extends { type: "text" | "secret" }
       ? string
       : S extends { type: "number" }
@@ -1000,7 +1012,7 @@ declare namespace Phoenix {
         : never;
 
   type SettingValues<S> = {
-    readonly [K in keyof S as S[K] extends { type: "button" | "select" } ? never : K]: SettingValue<S[K]>;
+    readonly [K in keyof S as S[K] extends { type: "button" | "select" | "notice" } ? never : K]: SettingValue<S[K]>;
   } & {
     -readonly [K in keyof S as S[K] extends { type: "select" } ? K : never]: SettingValue<S[K]>;
   };
@@ -1050,6 +1062,8 @@ declare namespace Phoenix {
     readonly discord: Discord;
     /// Raw access to Phoenix's Android host modules (`GuestHost.invoke`). Present with `hooks`.
     readonly bridge: Bridge;
+    /// The plugin's own native library. Present with `native` once the user accepted it.
+    readonly native?: Native;
     /// `.theme.css` themes on Desktop Phoenix.
     readonly themes?: Themes;
     /// Spotify behaviors to turn off, on Desktop Phoenix.
@@ -1118,6 +1132,8 @@ declare namespace Phoenix {
     description: string;
     version: string;
     author: string;
+    /// Runs on any listed host. Omit to run everywhere. CPU suffixes describe the client process.
+    platform?: PluginPlatform | readonly PluginPlatform[];
     /// Stays off until the user turns it on.
     enabled?: false;
     /// Shown on the site before the user installs it.
@@ -1137,9 +1153,33 @@ declare namespace Phoenix {
   /// - `http` `fetch` to any host, and images and links Discord draws from any host.
   /// - `messages` `phoenix.messages`, which reads and rewrites message and composer text.
   /// - `hooks` `bridge`, the raw view tree and `gateway.onSend`, plus everything above.
-  type Permission = "gateway" | "discord" | "http" | "messages" | "hooks";
+  /// - `native` `phoenix.native`, which loads the plugin's own native library. Not implied by
+  ///   `hooks`: the user accepts it in a warning dialog first, and until then `native` is missing.
+  type Permission = "gateway" | "discord" | "http" | "messages" | "hooks" | "native";
 
   type Platform = "android" | "ios" | "windows" | "linux" | "macos";
+  type PluginPlatform = "mobile" | "desktop" | Platform
+    | `${Platform}-${"x86" | "arm" | "i686" | "x86_64" | "armv7" | "arm64" | "aarch64"}`;
+
+  /// A library exports `int sunbird_native_init(const SunbirdApi *api)` (0 on success) and may
+  /// export `void sunbird_native_unload(void)`. `api` is `Api` in `crates/runtime/src/native.rs`
+  /// (version 1): `u32 version`, `usize context`, then `log`, `hook`, `unhook`, `query`,
+  /// `observe_draw`, `redraw`, `index`, `cached`, `cache`, `keep_frames` and `present_again`,
+  /// each taking `context` first. Hooks go through Sunbird's ShadowHook, so they don't collide
+  /// with Sunbird's own, and come off when the plugin unloads. The library stays mapped after
+  /// that, and a reload calls `init` again.
+  /// A library may also export `int sunbird_native_early(const SunbirdApi *api)`: from the next
+  /// start on, while its plugin stays on, it runs from Sunbird's constructor before Discord's own
+  /// code, and the first `load` of such a library asks the user to restart.
+  /// On Desktop the debug console's inspection methods (`strings`, `read`, `dis`, ...) are here too.
+  interface Native {
+    /// Downloads the library for this platform from `url` (https) unless a copy is saved, checks
+    /// its SHA-256 against `sha256`, loads it and runs its `init`. Resolves to its id.
+    load(url: string, sha256: string): Promise<number>;
+    /// Runs export `name`, `void name(const u8 *arg, usize len, void (*reply)(void *slot, const u8
+    /// *bytes, usize len), void *slot)`, on the calling thread. Returns what it passed to `reply`.
+    call(library: number, name: string, arg?: string): string | undefined;
+  }
 
   interface Bridge {
     /// Invokes a native Phoenix host module method by its `hh.jb` numeric IDs (see
@@ -1208,10 +1248,13 @@ declare namespace Phoenix {
     authorize(options: AuthorizeOptions): Promise<string>;
     /// Intercepts outgoing Discord API calls matching `filter` (evaluated in Rust so non-matching
     /// calls never enter JS). Return `false` to drop the request, `{ body }` to replace its body,
-    /// or nothing to pass it through unchanged.
+    /// or nothing to pass it through unchanged. Dropping a message send or edit marks it failed.
+    /// On desktop the result may be a Promise: the request waits for it (without holding a
+    /// thread) up to 60s and is dropped after that, and the client's later messages queue behind
+    /// it. Mobile sends the request on unchanged while a Promise is pending.
     onRequest(
       filter: RequestFilter,
-      handler: (req: InterceptedRequest) => RequestHookResult
+      handler: (req: InterceptedRequest) => RequestHookResult | Promise<RequestHookResult>
     ): Remover;
     /// Intercepts incoming Discord API responses matching `filter` (evaluated in Rust so
     /// non-matching replies never enter JS). May return `{ body }` or `{ status, body }` to
@@ -1296,6 +1339,20 @@ declare namespace Phoenix {
     messageId: string;
     /// The message as Phoenix cached it, when it did.
     message?: Message;
+  }
+
+  /// What an `addMenuAction` row's menu was opened on. The id is under `id`
+  /// and under the name its own kind carries, so a row registered for one
+  /// menu can read either. Unlike `UiContext.channelId`, a channel menu's
+  /// `channelId` is the channel that was right clicked, not the open one.
+  interface MenuContext {
+    target: "user" | "channel" | "guild";
+    id: string;
+    userId?: string;
+    channelId?: string;
+    guildId?: string;
+    /// The signed-in user's snowflake id, when available from Phoenix's cache.
+    currentUserId: string | null;
   }
 
   type NodeMatch = string | { exact: string } | { prefix: string };
@@ -1431,6 +1488,9 @@ declare namespace Phoenix {
     | { type: "buttons"; buttons: ProfileAction[] };
 
   interface UserPanel {
+    /// A URL drawn as a small square before the title and subtitle, like a song's cover art.
+    /// A web image needs `http`, and one the plugin may not draw is left out.
+    image?: string;
     /// One line each unless broken with `\n`; text past the panel's width is cut, so wrap
     /// long text yourself.
     title: string;
@@ -1509,6 +1569,11 @@ declare namespace Phoenix {
     durationMs?: number;
     /// Runs when the notification banner is tapped, or on desktop when its Open button is pressed.
     onPress?(): void;
+    /// An `https` picture on the banner's left, like an avatar or a server icon, from a host the
+    /// plugin may load images from (Discord's CDN, or any with `http`). Desktop only.
+    image?: string;
+    /// The picture's shape, `"circle"` by default; `"square"` rounds its corners.
+    imageShape?: "circle" | "square";
   }
 
   /// Plugin UI next to Phoenix's own. Plugin callbacks run off the UI threads, so drawn results
@@ -1523,6 +1588,11 @@ declare namespace Phoenix {
     /// source, drawn in the bar's icon color, or in `tint` while it is set; a `res://` icon shows
     /// `label` instead.
     addComposerButton(options: ButtonOptions): ButtonRemover;
+    /// In the account row at the foot of the channel list, left of Mute, drawn like its buttons:
+    /// `icon` as SVG source in the row's icon color, or in `tint` while it is set, with `label` as
+    /// its tooltip. A `res://` icon shows `label` instead. Only Desktop Phoenix draws it;
+    /// elsewhere it does nothing.
+    addAccountButton(options: ButtonOptions): ButtonRemover;
     /// A line under each message's content, or after its timestamp with `placement: "header"`.
     /// It runs once per message and place, and the result is kept until `update`.
     addMessageAccessory(options: {
@@ -1583,6 +1653,28 @@ declare namespace Phoenix {
       /// build without one to copy; phones ignore it for now and need `onPress`.
       children?: { label: string; icon?: Icon; danger?: boolean; onPress(ctx: MessageContext): void }[];
     }): Remover;
+    /// A row in the context menu on a person (the member list, a message's
+    /// author, a voice channel, a DM), on a channel in the channel list, or on
+    /// a server in the server list, under Discord's own rows. The menu closes
+    /// on press. Desktop only.
+    addMenuAction?(options: {
+      target: "user" | "channel" | "guild";
+      label: string;
+      icon?: Icon;
+      danger?: boolean;
+      priority?: number;
+      /// Asked once each time the menu opens, and never awaited: a promise
+      /// counts as shown.
+      visible?(ctx: MenuContext): boolean | Promise<boolean>;
+      /// Required unless `children` is given.
+      onPress?(ctx: MenuContext): void;
+      /// Makes the row a submenu of these.
+      children?: { label: string; icon?: Icon; danger?: boolean; onPress(ctx: MenuContext): void }[];
+      /// Asked as the submenu opens, so a row can say what pressing it will do
+      /// for what the menu is on ("Unfavorite" rather than "Favorite"). Return
+      /// one entry per `children` row; anything else leaves them as registered.
+      relabel?(ctx: MenuContext): (string | { label: string; icon?: Icon; danger?: boolean })[];
+    }): Remover;
     /// A section at the end of a profile's main tab.
     addProfileSection(options: {
       title: string;
@@ -1620,12 +1712,13 @@ declare namespace Phoenix {
     openPage(options: { title: string; sections: PageSection[] }): PageHandle;
     /// Hides every Phoenix view matching `accessibilityId` (e.g. `"composer.gift"` or
     /// `"Record Voice Message"`) by omitting it from its parent's child list. Call the returned
-    /// function to restore it. Desktop only knows `"composer.gift"`.
+    /// function to restore it. Desktop only knows `"composer.gift"` and `"dm.call"`,
+    /// which there takes the DM header's video call button with it.
     hide(accessibilityId: string): Remover;
     /// Hides the count of pending friend requests (the DM list's Friends row, the inbox's Friends
     /// tab, the Friends page's Pending tab and their share of the Home button's count) or message
-    /// requests (the DM list's Message Requests row) until the returned function runs. The
-    /// requests themselves stay listed. Desktop only.
+    /// requests (the DM list's Message Requests row and their share of the Home button's count)
+    /// until the returned function runs. The requests themselves stay listed. Desktop only.
     hideCount?(count: "friendRequests" | "messageRequests"): Remover;
     /// Turns off Desktop Phoenix's solo DM call disconnect after 3 minutes (`"dmCall"`) or the
     /// guild AFK move and disconnect (`"guildAfk"`) until the returned function runs. Desktop
@@ -1648,10 +1741,10 @@ declare namespace Phoenix {
     /// "Message forwarded!" toast instead. Available on Desktop Phoenix builds with a
     /// recognized forward dialog.
     stayAfterForward?(): Remover;
-    /// Runs `run` when `key` (one letter or digit) is pressed with the given modifiers while
-    /// Discord is focused, and keeps the key from Discord. `ctrl` or `alt` is required.
-    /// Desktop Phoenix only. On macOS `ctrl` is Command and `alt` is Option. Linux and macOS
-    /// match the key by its place on a US QWERTY keyboard, whatever the layout.
+    /// Runs `run` and consumes the key while Discord is focused. `ctrl` or `alt` is required.
+    /// Desktop supports letters and digits. Where the GPUI shortcut hook is available, use
+    /// Discord's key names such as `up`, `f9` and `escape`. On macOS `ctrl` is Command and `alt`
+    /// is Option.
     addShortcut?(options: {
       key: string;
       ctrl?: boolean;
@@ -1750,17 +1843,43 @@ declare namespace Phoenix {
     plugin: string;
   }
 
+  /// One value a command takes. Desktop lists it as an option in Discord's command UI; mobile
+  /// reads it from the words typed after `/name` (a `"quoted run"` counts as one word, and a last
+  /// `text` option takes the rest of the line).
+  interface CommandOption {
+    /// Lowercase, without spaces, at most 32 characters.
+    name: string;
+    description?: string;
+    /// `text` when left out.
+    type?: "text" | "integer" | "number" | "boolean" | "user" | "channel" | "role";
+    /// Required options come before optional ones.
+    required?: boolean;
+  }
+
+  /// What `execute` gets besides the `UiContext`: the declared options' values by name, numbers and
+  /// booleans as themselves, users, channels and roles as id strings. Options left out are missing.
+  interface CommandContext extends UiContext {
+    options?: Record<string, string | number | boolean>;
+  }
+
   /// Slash commands typed in the message box. Matching ones are listed first in Discord's `/`
   /// suggestions, and picking one fills in `/name `. Desktop lists them as a Sunbird app's
-  /// commands with one `args` option.
+  /// commands, with the declared `options` and none when a command declares none.
   interface Commands {
-    /// `execute` runs when `/name args` is sent. Return text to send that instead, or nothing
-    /// (or a promise) to send nothing.
+    /// `execute` runs when `/name ...` is sent, with the text after the name as `args` (the
+    /// options' values in order, on desktop) and the declared options in `ctx.options`. Values
+    /// that don't fit the options show why instead of running it. Return text to send that
+    /// instead, or nothing (or a promise) to send nothing. `ctx.reply` shows text only to the
+    /// user.
     register(options: {
       name: string;
       description?: string;
       icon?: Icon;
-      execute(args: string, ctx: UiContext): string | { content: string } | void | Promise<unknown>;
+      options?: CommandOption[];
+      execute(
+        args: string,
+        ctx: CommandContext,
+      ): string | { content: string } | void | Promise<unknown>;
     }): Remover;
     list(): CommandInfo[];
   }

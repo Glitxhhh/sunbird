@@ -13,7 +13,6 @@ use std::sync::{
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::stream::{
-   self,
    HdGate,
    STREAM_FEATURES,
 };
@@ -30,7 +29,7 @@ static GATE: OnceLock<(GateFn, bool)> = OnceLock::new();
 static PERKS: OnceLock<(PerksFn, u8, u8)> = OnceLock::new();
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let found = match crate::located::get("stream::stream_quality", || stream::stream_quality(ix)) {
+   let found = match crate::located::STREAM_QUALITY.get(ix) {
       Ok(found) => found,
       Err(err) => return log::warn!("stream quality: {err}"),
    };

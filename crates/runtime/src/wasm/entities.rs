@@ -4,6 +4,10 @@
 
 use std::{
    borrow::Cow,
+   ops::{
+      BitAnd,
+      BitOr,
+   },
    sync::{
       Arc,
       Mutex,
@@ -25,7 +29,9 @@ use crate::wasm::{
    Guest,
    bindings::sunbird::plugin::entities::{
       self,
+      AttachmentFlags,
       EditError,
+      MessageFlags,
       StickerFormat,
       StickerItem,
    },
@@ -208,14 +214,16 @@ impl Entity {
       if !self.lease.writable {
          return Err(EditError::ReadOnly);
       }
-      if !self.lease.live.load(Ordering::Acquire) {
-         return Err(EditError::TooLate);
-      }
       let mut doc = self
          .lease
          .doc
          .lock()
          .unwrap_or_else(PoisonError::into_inner);
+      // Under the lock, so once a hook's lease ends and its caller holds the
+      // document, no late edit from that hook lands in it.
+      if !self.lease.live.load(Ordering::Acquire) {
+         return Err(EditError::TooLate);
+      }
       let edited = walk_mut(&mut doc.parsed, &self.path)
          .and_then(edit)
          .ok_or(EditError::TooLate)?;
@@ -518,6 +526,60 @@ impl entities::HostEmbed for Guest {
    }
 }
 
+const MESSAGE_BITS: [(MessageFlags, u64); 19] = [
+   (MessageFlags::CROSSPOSTED, 1 << 0),
+   (MessageFlags::IS_CROSSPOST, 1 << 1),
+   (MessageFlags::SUPPRESS_EMBEDS, 1 << 2),
+   (MessageFlags::SOURCE_MESSAGE_DELETED, 1 << 3),
+   (MessageFlags::URGENT, 1 << 4),
+   (MessageFlags::HAS_THREAD, 1 << 5),
+   (MessageFlags::EPHEMERAL, 1 << 6),
+   (MessageFlags::LOADING, 1 << 7),
+   (MessageFlags::FAILED_TO_MENTION_SOME_ROLES_IN_THREAD, 1 << 8),
+   (MessageFlags::GUILD_FEED_HIDDEN, 1 << 9),
+   (MessageFlags::SHOULD_SHOW_LINK_NOT_DISCORD_WARNING, 1 << 10),
+   (MessageFlags::SUPPRESS_NOTIFICATIONS, 1 << 12),
+   (MessageFlags::IS_VOICE_MESSAGE, 1 << 13),
+   (MessageFlags::HAS_SNAPSHOT, 1 << 14),
+   (MessageFlags::IS_COMPONENTS_V2, 1 << 15),
+   (MessageFlags::SENT_BY_SOCIAL_LAYER_INTEGRATION, 1 << 16),
+   (MessageFlags::HIDDEN_SUSPENDED_USER, 1 << 17),
+   (MessageFlags::IS_FIRST_BOOSTER, 1 << 18),
+   (MessageFlags::IS_GUILD_OFFICIAL, 1 << 19),
+];
+
+const ATTACHMENT_BITS: [(AttachmentFlags, u64); 8] = [
+   (AttachmentFlags::IS_CLIP, 1 << 0),
+   (AttachmentFlags::IS_THUMBNAIL, 1 << 1),
+   (AttachmentFlags::IS_REMIX, 1 << 2),
+   (AttachmentFlags::IS_SPOILER, 1 << 3),
+   (AttachmentFlags::CONTAINS_EXPLICIT_MEDIA, 1 << 4),
+   (AttachmentFlags::IS_ANIMATED, 1 << 5),
+   (AttachmentFlags::CONTAINS_GORE_CONTENT, 1 << 6),
+   (AttachmentFlags::CONTAINS_SELF_HARM_CONTENT, 1 << 7),
+];
+
+fn decode_flags<F: Copy + BitOr<Output = F>>(raw: u64, none: F, bits: &[(F, u64)]) -> F {
+   bits
+      .iter()
+      .filter(|(_, bit)| raw & bit != 0)
+      .fold(none, |flags, &(flag, _)| flags | flag)
+}
+
+/// `raw` with the named bits replaced by `flags`, keeping bits without a name.
+fn encode_flags<F: Copy + PartialEq + BitAnd<Output = F>>(
+   flags: F,
+   raw: u64,
+   none: F,
+   bits: &[(F, u64)],
+) -> u64 {
+   let named = bits.iter().fold(0, |mask, (_, bit)| mask | bit);
+   bits
+      .iter()
+      .filter(|&&(flag, _)| flags & flag != none)
+      .fold(raw & !named, |raw, (_, bit)| raw | bit)
+}
+
 impl entities::HostAttachment for Guest {
    fn id(&mut self, attachment: Resource<Entity>) -> Option<u64> {
       self
@@ -577,15 +639,26 @@ impl entities::HostAttachment for Guest {
          .flatten()
    }
 
-   fn flags(&mut self, attachment: Resource<Entity>) -> u64 {
-      self
+   fn flags(&mut self, attachment: Resource<Entity>) -> AttachmentFlags {
+      let raw = self
          .with_entity(&attachment, |attachment| attachment.number("flags"))
-         .unwrap_or(0)
+         .unwrap_or(0);
+      decode_flags(raw, AttachmentFlags::empty(), &ATTACHMENT_BITS)
    }
 
-   fn set_flags(&mut self, attachment: Resource<Entity>, value: u64) -> Result<(), EditError> {
+   fn set_flags(
+      &mut self,
+      attachment: Resource<Entity>,
+      value: AttachmentFlags,
+   ) -> Result<(), EditError> {
       self.edit_entity(&attachment, |attachment| {
-         attachment.set("flags", Json::from(value))
+         let raw = encode_flags(
+            value,
+            attachment.number("flags"),
+            AttachmentFlags::empty(),
+            &ATTACHMENT_BITS,
+         );
+         attachment.set("flags", Json::from(raw))
       })
    }
 
@@ -632,14 +705,34 @@ impl entities::HostMessage for Guest {
       })
    }
 
-   fn flags(&mut self, message: Resource<Entity>) -> u64 {
-      self
+   fn flags(&mut self, message: Resource<Entity>) -> MessageFlags {
+      let raw = self
          .with_entity(&message, |message| message.number("flags"))
-         .unwrap_or(0)
+         .unwrap_or(0);
+      decode_flags(raw, MessageFlags::empty(), &MESSAGE_BITS)
    }
 
-   fn set_flags(&mut self, message: Resource<Entity>, value: u64) -> Result<(), EditError> {
-      self.edit_entity(&message, |message| message.set("flags", Json::from(value)))
+   fn encode_flags(&mut self, message: Resource<Entity>, value: MessageFlags) -> u64 {
+      let raw = self
+         .with_entity(&message, |message| message.number("flags"))
+         .unwrap_or(0);
+      encode_flags(value, raw, MessageFlags::empty(), &MESSAGE_BITS)
+   }
+
+   fn set_flags(
+      &mut self,
+      message: Resource<Entity>,
+      value: MessageFlags,
+   ) -> Result<(), EditError> {
+      self.edit_entity(&message, |message| {
+         let raw = encode_flags(
+            value,
+            message.number("flags"),
+            MessageFlags::empty(),
+            &MESSAGE_BITS,
+         );
+         message.set("flags", Json::from(raw))
+      })
    }
 
    fn nonce(&mut self, message: Resource<Entity>) -> Option<String> {
@@ -802,12 +895,13 @@ impl entities::HostMessage for Guest {
    }
 }
 
-/// A request or response body, with its text for shapes the views miss.
+/// A request or response body, with its bytes for shapes the views miss.
 pub struct Body {
-   pub root: Entity,
-   pub text: Option<String>,
-   /// Whether `text` parsed as JSON.
-   pub json: bool,
+   pub root:  Entity,
+   /// Shared with the hooks before and after this one.
+   pub bytes: Arc<Vec<u8>>,
+   /// Whether `bytes` parsed as JSON.
+   pub json:  bool,
 }
 
 impl entities::HostBody for Guest {
@@ -828,7 +922,8 @@ impl entities::HostBody for Guest {
    }
 
    fn text(&mut self, body: Resource<Body>) -> Option<String> {
-      self.table.get(&body).ok()?.text.clone()
+      let body = self.table.get(&body).ok()?;
+      std::str::from_utf8(&body.bytes).ok().map(str::to_owned)
    }
 
    fn json(&mut self, body: Resource<Body>) -> Option<Resource<Entity>> {

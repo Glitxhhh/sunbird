@@ -29,7 +29,6 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::locate::rail;
 
 use crate::{
-   accessories,
    gpui::{
       self,
       RawAnyElement,
@@ -59,17 +58,19 @@ pub struct Button {
    pub label: String,
 }
 
-/// `fn(out, &Rail, index, u32, bool, window, cx) -> out`. The two small
-/// arguments ride in whole registers or stack slots, so they pass through as
-/// `usize`.
+/// `fn(out, &Rail, index, u32, bool, window, cx) -> out`, with one more
+/// word before the window from build 2383. The small arguments ride in whole
+/// registers or stack slots, so all pass through as `usize`, and older builds
+/// never read the extra last one.
 type ItemFn = unsafe extern "C" fn(
    *mut RawAnyElement,
    *mut u8,
    usize,
    usize,
    usize,
-   *mut c_void,
-   *mut c_void,
+   usize,
+   usize,
+   usize,
 ) -> *mut RawAnyElement;
 
 /// `fn(out, &Rail, window, cx) -> out`, the list's render.
@@ -113,8 +114,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       log::warn!("server list: GPUI push primitives unavailable, no plugin buttons");
       return;
    }
-   let found = crate::located::get("rail::list", || rail::list(ix))
-      .and_then(|list| Ok((list, crate::located::get("rail::item", || rail::item(ix))?)));
+   let found = crate::located::RAIL_LIST
+      .get(ix)
+      .and_then(|list| Ok((list, crate::located::RAIL_ITEM.get(ix)?)));
    let (list, entries) = match found {
       Ok(found) => found,
       Err(err) => {
@@ -166,7 +168,7 @@ pub fn set(button: Button) {
    }
    drop(buttons);
    REMEASURE.store(true, Ordering::Release);
-   accessories::invalidate_discord_windows();
+   invalidate();
 }
 
 pub fn remove(ids: &[u64]) {
@@ -176,11 +178,21 @@ pub fn remove(ids: &[u64]) {
    if buttons.len() != before {
       drop(buttons);
       REMEASURE.store(true, Ordering::Release);
-      accessories::invalidate_discord_windows();
+      invalidate();
    }
 }
 
+pub fn invalidate() {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::ServerRail]);
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   crate::accessories::invalidate_discord_windows();
+}
+
 extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut c_void) -> *mut u8 {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   // SAFETY: Rail::render receives the live Window on GPUI's UI thread.
+   unsafe { crate::redraw::capture(crate::redraw::Target::ServerRail, window) };
    // The jump is written just before `HEIGHTS` is set, all before Discord
    // runs.
    let heights = HEIGHTS.wait();
@@ -216,14 +228,15 @@ extern "C" fn item(
    index: usize,
    a3: usize,
    a4: usize,
-   window: *mut c_void,
-   cx: *mut c_void,
+   a5: usize,
+   a6: usize,
+   a7: usize,
 ) -> *mut RawAnyElement {
    // The jump is written just before `ORIGINAL` is set, all before Discord
    // runs.
    let original = *ORIGINAL.wait();
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
-   let returned = unsafe { original(out, rail, index, a3, a4, window, cx) };
+   let returned = unsafe { original(out, rail, index, a3, a4, a5, a6, a7) };
    if index == HOME && !returned.is_null() {
       let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(returned)));
    }
@@ -274,7 +287,7 @@ fn pill(button: &Button) -> Option<RawDiv> {
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
       s.solid_background(color_to_hsla(palette.bg_surface, None));
    });
-   #[cfg(windows)]
+   #[cfg(all(windows, x86_desktop))]
    gpui::hover_background(
       &mut pill,
       &format!("sunbird-server-list-button-{}", button.id),

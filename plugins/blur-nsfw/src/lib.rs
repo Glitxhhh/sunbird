@@ -14,6 +14,7 @@ use sunbird::plugin::{
    discord_write::intercept_responses,
    entities::{
       Attachment,
+      AttachmentFlags,
       Body,
       Embed,
       Message,
@@ -83,8 +84,6 @@ enum Hook {
    Search,
    MessagePatch,
 }
-
-const IS_SPOILER: u64 = 1 << 3;
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::new());
@@ -223,10 +222,10 @@ fn is_kind(attachment: &Attachment, kind: &str) -> bool {
 
 fn spoiler_attachment(attachment: &Attachment) -> bool {
    let flags = attachment.flags();
-   if flags & IS_SPOILER != 0 {
+   if flags.contains(AttachmentFlags::IS_SPOILER) {
       return false;
    }
-   attachment.set_flags(flags | IS_SPOILER).is_ok()
+   attachment.set_flags(flags | AttachmentFlags::IS_SPOILER).is_ok()
 }
 
 fn spoiler_link(message: &Message, url: &str) -> bool {

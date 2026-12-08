@@ -15,6 +15,42 @@ interface entities {
       too-late,
    }
 
+   /// Discord's message flags, resources/message#message-flags. Setting them keeps the bits
+   /// Discord added that have no name here.
+   flags message-flags {
+      crossposted,
+      is-crosspost,
+      suppress-embeds,
+      source-message-deleted,
+      urgent,
+      has-thread,
+      ephemeral,
+      loading,
+      failed-to-mention-some-roles-in-thread,
+      guild-feed-hidden,
+      should-show-link-not-discord-warning,
+      suppress-notifications,
+      is-voice-message,
+      has-snapshot,
+      is-components-v2,
+      sent-by-social-layer-integration,
+      hidden-suspended-user,
+      is-first-booster,
+      is-guild-official,
+   }
+
+   /// Discord's attachment flags, resources/message#attachment-flags.
+   flags attachment-flags {
+      is-clip,
+      is-thumbnail,
+      is-remix,
+      is-spoiler,
+      contains-explicit-media,
+      is-animated,
+      contains-gore-content,
+      contains-self-harm-content,
+   }
+
    resource user {
       id: func() -> option<snowflake>;
       username: func() -> option<string>;
@@ -57,8 +93,8 @@ interface entities {
       content-type: func() -> option<string>;
       url: func() -> option<string>;
       proxy-url: func() -> option<string>;
-      %flags: func() -> u64;
-      set-flags: func(value: u64) -> result<_, edit-error>;
+      %flags: func() -> attachment-flags;
+      set-flags: func(value: attachment-flags) -> result<_, edit-error>;
    }
 
    enum sticker-format {
@@ -81,8 +117,11 @@ interface entities {
       author: func() -> option<user>;
       content: func() -> option<string>;
       set-content: func(text: string) -> result<_, edit-error>;
-      %flags: func() -> u64;
-      set-flags: func(value: u64) -> result<_, edit-error>;
+      %flags: func() -> message-flags;
+      set-flags: func(value: message-flags) -> result<_, edit-error>;
+      /// Discord's number for `value`, keeping the bits this message has that `message-flags`
+      /// doesn't name, since an edit request must send every flag the message already has.
+      encode-flags: func(value: message-flags) -> u64;
       nonce: func() -> option<string>;
       embeds: func() -> list<embed>;
       /// Drops the embeds at `indices` of `embeds`.

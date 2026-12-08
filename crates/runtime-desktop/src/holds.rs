@@ -10,8 +10,10 @@ use std::sync::{
    },
 };
 
+#[cfg(all(target_os = "linux", x86_desktop))] use crate::wheel;
 use crate::{
    avatar_viewer,
+   call_buttons,
    call_idle::{
       self,
       Timer,
@@ -22,12 +24,16 @@ use crate::{
       Count,
    },
    forward,
+   reactions,
+   roles,
    sidebar,
+   sound_volume,
    spotify::{
       self,
       Tweak,
    },
    stream,
+   user_link,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,11 +41,20 @@ pub enum Hold {
    HiddenCount(Count),
    CallIdleOff(Timer),
    AvatarViewer,
+   FavoriteMedia,
    StreamQuality,
    CollapsedChannels,
+   ExpandRoles,
    StayAfterForward,
+   OpenUnloadedUsers,
+   QuickReactions(u8),
+   SoundVolume(u8),
    HiddenGift,
+   HiddenCalls,
+   NoF1,
    Spotify(Tweak),
+   WheelLineHeight,
+   NoMessageFade,
 }
 
 struct Held {
@@ -55,18 +70,41 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 pub fn take(owner: &str, hold: Hold) -> Option<u64> {
    let taken = match hold {
       Hold::CollapsedChannels => sidebar::collapse(true),
+      Hold::ExpandRoles => roles::acquire(),
       Hold::StayAfterForward => forward::acquire(),
+      Hold::OpenUnloadedUsers => user_link::acquire(),
+      #[cfg(all(target_os = "linux", x86_desktop))]
+      Hold::WheelLineHeight => wheel::acquire(),
+      #[cfg(not(all(target_os = "linux", x86_desktop)))]
+      Hold::WheelLineHeight => false,
+      #[cfg(x86_desktop)]
+      Hold::NoMessageFade => crate::message_fade::ready(),
+      #[cfg(not(x86_desktop))]
+      Hold::NoMessageFade => false,
+      Hold::QuickReactions(_) => reactions::ready(),
+      Hold::SoundVolume(_) => sound_volume::ready(),
       Hold::HiddenGift => composer::hide_gift(true),
       Hold::Spotify(tweak) => spotify::acquire(tweak),
       Hold::AvatarViewer => avatar_viewer::ready(),
+      #[cfg(x86_desktop)]
+      Hold::FavoriteMedia => crate::favorite_media::ready(),
+      #[cfg(not(x86_desktop))]
+      Hold::FavoriteMedia => false,
       Hold::StreamQuality => stream::ready(),
-      Hold::HiddenCount(_) | Hold::CallIdleOff(_) => true,
+      Hold::HiddenCalls => call_buttons::ready(),
+      Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 => true,
    };
    if !taken {
       return None;
    }
    let id = NEXT.fetch_add(1, Ordering::Relaxed);
    let mut holds = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+   // The newest hold wins, so its count is the one to show.
+   if let Hold::QuickReactions(count) = hold
+      && !reactions::set(Some(count))
+   {
+      return None;
+   }
    holds.push(Held {
       id,
       owner: owner.to_owned(),
@@ -89,6 +127,7 @@ pub fn forget(owner: &str) {
 
 fn drop_where(gone: impl Fn(&Held) -> bool) {
    let mut holds = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut reactions_gone = false;
    holds.retain(|entry| {
       if !gone(entry) {
          return true;
@@ -98,19 +137,40 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
             sidebar::collapse(false);
          },
          Hold::StayAfterForward => forward::release(),
+         Hold::OpenUnloadedUsers => user_link::release(),
+         Hold::ExpandRoles => roles::release(),
+         #[cfg(all(target_os = "linux", x86_desktop))]
+         Hold::WheelLineHeight => wheel::release(),
+         #[cfg(not(all(target_os = "linux", x86_desktop)))]
+         Hold::WheelLineHeight => {},
          Hold::HiddenGift => {
             composer::hide_gift(false);
          },
          Hold::Spotify(tweak) => spotify::release(tweak),
+         Hold::QuickReactions(_) => reactions_gone = true,
          Hold::AvatarViewer
+         | Hold::FavoriteMedia
+         | Hold::NoMessageFade
          | Hold::StreamQuality
+         | Hold::HiddenCalls
+         | Hold::NoF1
+         | Hold::SoundVolume(_)
          | Hold::HiddenCount(_)
          | Hold::CallIdleOff(_) => {},
       }
       false
    });
+   if reactions_gone {
+      reactions::set(quick_reactions(&holds));
+   }
    apply(&holds);
    drop(holds);
+}
+
+fn quick_reactions(held: &[Held]) -> Option<u8> {
+   held.iter().rev().find_map(|entry| {
+      if let Hold::QuickReactions(count) = entry.hold { Some(count) } else { None }
+   })
 }
 
 /// Sets the switches that take the whole set of holds at once.
@@ -121,6 +181,15 @@ fn apply(held: &[Held]) {
    call_idle::turn_off(held.iter().filter_map(|entry| {
       if let Hold::CallIdleOff(timer) = entry.hold { Some(timer) } else { None }
    }));
+   sound_volume::set(held.iter().filter_map(|entry| {
+      if let Hold::SoundVolume(percent) = entry.hold { Some(percent) } else { None }
+   }));
    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
+   #[cfg(x86_desktop)]
+   crate::favorite_media::enable(held.iter().any(|entry| entry.hold == Hold::FavoriteMedia));
+   #[cfg(x86_desktop)]
+   crate::message_fade::enable(held.iter().any(|entry| entry.hold == Hold::NoMessageFade));
    stream::unlock(held.iter().any(|entry| entry.hold == Hold::StreamQuality));
+   call_buttons::hide(held.iter().any(|entry| entry.hold == Hold::HiddenCalls));
+   phoenix_ui_desktop::take_f1(held.iter().any(|entry| entry.hold == Hold::NoF1));
 }

@@ -29,8 +29,10 @@ use std::{
 };
 
 use crate::{
+   Autostart,
    DesktopHost,
    Error,
+   Pick,
    TrayAction,
 };
 
@@ -38,6 +40,7 @@ use crate::{
 /// lingers as a zombie.
 fn spawn_reaped(command: &mut Command) -> Result<(), Error> {
    let mut child = command
+      .env_remove("DYLD_INSERT_LIBRARIES")
       .stdin(Stdio::null())
       .stdout(Stdio::null())
       .stderr(Stdio::null())
@@ -58,6 +61,7 @@ fn spawn_reaped(command: &mut Command) -> Result<(), Error> {
 /// Returns what it printed, `None` when it failed or was cancelled.
 fn osascript(line: &str, title: &str, body: &str) -> Option<String> {
    let output = Command::new("/usr/bin/osascript")
+      .env_remove("DYLD_INSERT_LIBRARIES")
       .args([
          "-e",
          "on run argv",
@@ -131,9 +135,9 @@ impl DesktopHost for Host {
          .find(|app| app.join("Contents/MacOS/sunbird").is_file())
    }
 
-   fn set_autostart(enabled: bool) -> Result<(), Error> {
+   fn set_autostart(mode: Autostart) -> Result<(), Error> {
       let agent = launch_agent().ok_or_else(|| platform("HOME is unset".to_owned()))?;
-      if !enabled {
+      if mode == Autostart::Disabled {
          return match std::fs::remove_file(&agent) {
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
                Err(platform(format!("{}: {err}", agent.display())))
@@ -165,6 +169,7 @@ impl DesktopHost for Host {
       }
       let fail = |message: String| Error::Platform { message };
       let mut child = Command::new("/usr/bin/pbcopy")
+         .env_remove("DYLD_INSERT_LIBRARIES")
          .stdin(Stdio::piped())
          .stdout(Stdio::null())
          .stderr(Stdio::null())
@@ -185,11 +190,17 @@ impl DesktopHost for Host {
       spawn_reaped(Command::new("/usr/bin/open").arg("--").arg(target))
    }
 
-   fn pick_js_path() -> Option<PathBuf> {
+   fn pick_path(pick: &Pick) -> Option<PathBuf> {
+      let (title, extensions) = (pick.title, pick.extensions);
+      // SAFETY: only reads the calling thread's identity.
+      if unsafe { pthread_main_np() } != 0 {
+         // SAFETY: on the main thread inside its run loop's autorelease pool.
+         return unsafe { open_panel(title, extensions) };
+      }
       let (tx, rx) = mpsc::channel();
       on_main(move || {
          // SAFETY: on the main thread inside its autorelease pool.
-         let picked = unsafe { pick_js_open_panel() };
+         let picked = unsafe { open_panel(title, extensions) };
          let _ = tx.send(picked);
       });
       rx.recv().ok().flatten()
@@ -301,7 +312,7 @@ unsafe fn write_pasteboard(text: &str) -> bool {
 /// # Safety
 ///
 /// Must run on the main thread inside an autorelease pool.
-unsafe fn pick_js_open_panel() -> Option<PathBuf> {
+unsafe fn open_panel(title: &str, extensions: &[&str]) -> Option<PathBuf> {
    const MODAL_OK: isize = 1;
    // SAFETY: on the main thread; every AppKit object is checked for nil.
    unsafe {
@@ -313,16 +324,15 @@ unsafe fn pick_js_open_panel() -> Option<PathBuf> {
       if panel.is_null() {
          return None;
       }
-      send_id(
-         panel,
-         sel(c"setTitle:"),
-         ns_string("Install Sunbird Plugin (.js)"),
-      );
+      send_id(panel, sel(c"setTitle:"), ns_string(title));
       send_bool(panel, sel(c"setCanChooseFiles:"), true);
       send_bool(panel, sel(c"setCanChooseDirectories:"), false);
       send_bool(panel, sel(c"setAllowsMultipleSelection:"), false);
-      let types = send_id(class(c"NSArray"), sel(c"arrayWithObject:"), ns_string("js"));
+      let types = send(class(c"NSMutableArray"), sel(c"array"));
       if !types.is_null() {
+         for ext in extensions {
+            send_id(types, sel(c"addObject:"), ns_string(ext));
+         }
          send_id(panel, sel(c"setAllowedFileTypes:"), types);
       }
       let app = send(class(c"NSApplication"), sel(c"sharedApplication"));
@@ -357,6 +367,8 @@ unsafe extern "C" {
    fn objc_getClass(name: *const c_char) -> Id;
    fn sel_registerName(name: *const c_char) -> Sel;
    fn objc_msgSend();
+   #[cfg(target_arch = "x86_64")]
+   fn objc_msgSend_stret();
    fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
    fn objc_registerClassPair(class: Id);
    fn class_addMethod(class: Id, name: Sel, imp: *const c_void, types: *const c_char) -> bool;
@@ -555,9 +567,9 @@ fn start_status_item() {
                   ns_string(action.label()),
                   sel(c"sunbirdTray:"),
                   // An uppercase key adds Shift to the default Command, so
-                  // the menu shows the monitor's Shift-Command-I.
+                  // the menu shows the monitor's Shift-Command-X.
                   ns_string(if matches!(action, TrayAction::OpenDevtools) {
-                     "I"
+                     "X"
                   } else {
                      ""
                   }),
@@ -580,14 +592,15 @@ struct Shortcut {
    run:       fn(),
 }
 
-/// Sunbird's shortcuts while Discord is focused: Command-Shift-C opens its
+/// Sunbird's shortcuts while Discord is focused: Command-Shift-X opens its
 /// `DevTools`, which Discord leaves free. Matched by physical key code so
 /// non-Latin layouts (Russian, Greek, etc.) trigger the same key.
-const KVK_ANSI_C: u16 = 0x08;
+const KVK_ANSI_X: u16 = 0x07;
+const KVK_F1: u16 = 0x7A;
 const SHORTCUTS: [Shortcut; 1] = [Shortcut {
    modifiers: COMMAND_SHIFT,
-   code:      KVK_ANSI_C,
-   label:     "c",
+   code:      KVK_ANSI_X,
+   label:     "x",
    run:       crate::open_devtools,
 }];
 
@@ -630,6 +643,9 @@ extern "C" fn key_down(_block: *const Block, event: Id) -> Id {
          send_usize(event, sel(c"modifierFlags")),
       )
    };
+   if code == KVK_F1 && crate::f1_taken() {
+      return ptr::null_mut();
+   }
    let pressed = flags & MODIFIERS;
    let Some(shortcut) = SHORTCUTS
       .iter()
@@ -714,6 +730,6 @@ fn start_shortcuts() {
    if monitor.is_null() {
       log::info!("shortcuts: AppKit refused the key monitor");
    } else {
-      log::info!("shortcuts: Command-Shift-C opens DevTools");
+      log::info!("shortcuts: Command-Shift-X opens DevTools");
    }
 }

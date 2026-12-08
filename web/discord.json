@@ -1,44 +1,84 @@
 {
   "desktop": {
-    "linux": "0.1.0.2334",
-    "windows": "0.1.0.2229"
+    "linux": "0.1.0.2498",
+    "macos": "0.1.0.2498",
+    "windows": "0.1.0.2498"
   },
+  "distros": {
+    "windows-x86_64": {
+      "version": "0.1.0.2498",
+      "url": "https://development.dl2.discordapp.net/distro/phoenix/development/win/x64/2.0.1/full.distro",
+      "sha256": "b059a27c8e245642946211e5d485df316e1b1e0dbb448ed145083e64baaab67a",
+      "size": 230508740
+    },
+    "windows-aarch64": {
+      "version": "0.1.0.2498",
+      "url": "https://development.dl2.discordapp.net/distro/phoenix/development/win/arm64/2.0.1/full.distro",
+      "sha256": "2978eda4d6492d249e2dc701496cd706f685f72862fac44b800d258f881857ac",
+      "size": 214619611
+    },
+    "macos-aarch64": {
+      "version": "0.1.0.2498",
+      "url": "https://development.dl2.discordapp.net/distro/phoenix/development/osx/arm64/2.0.1/full.distro",
+      "sha256": "9eedabc4959cf41cc281524b5a906c52bee933d2159b320d5a0cd7a38591a982",
+      "size": 305177561
+    },
+    "macos-x86_64": {
+      "version": "0.1.0.2498",
+      "url": "https://development.dl2.discordapp.net/distro/phoenix/development/osx/x64/2.0.1/full.distro",
+      "sha256": "242e19255d09481ffba82ea1ad6a69cddedbbed03d20f00e8ee74875769afb12",
+      "size": 334514986
+    },
+    "linux-x86_64": {
+      "version": "0.1.0.2498",
+      "url": "https://development.dl2.discordapp.net/distro/phoenix/development/linux/x64/2.0.1/full.distro",
+      "sha256": "1c12ce8e1bc7c5b6a90bcc2de2cf85f51de03947c76538f117e437ce8fa523d7",
+      "size": 349559900
+    },
+    "linux-aarch64": {
+      "version": "0.1.0.2498",
+      "url": "https://development.dl2.discordapp.net/distro/phoenix/development/linux/arm64/2.0.1/full.distro",
+      "sha256": "466a3781634ec3bce500a48c5858321433b55983c0076705751013c4d832cc74",
+      "size": 333262964
+    }
+  },
+  "loaders": {},
   "android": {
-    "versionCode": 358200,
-    "versionName": "358.0 - Alpha",
-    "verifiedWith": "v0.4.1",
-    "url": "https://tracker.vendetta.rocks/tracker/download/358200/",
+    "versionCode": 358207,
+    "versionName": "358.7 - Alpha",
+    "verifiedWith": "v0.7.1",
+    "url": "https://tracker.vendetta.rocks/tracker/download/358207/",
     "splits": {
       "base": {
-        "sha256": "b9a76b6c0e414485463c73f0cf1f1a6178ffcdbfbe0b9ac6cf20c2fc2c04402e",
-        "size": 70851219
+        "sha256": "61816c7e961ce946c5f6779353f735a831357e5f03c1b31881942f4b99b326aa",
+        "size": 71957662
       },
       "config.arm64_v8a": {
-        "sha256": "5f56a863a9295d12b538060b138017a534febfb2ff169b30c83a8bef4ecd6913",
-        "size": 176422740
+        "sha256": "a97c0d9b1a68fb927cbe757a2cb79762e25ae642fc15147b2d9b094a4344d03e",
+        "size": 172310425
       },
       "config.armeabi_v7a": {
-        "sha256": "54e9a1feab2c14fd4a0f88d6dbfb61c62115968c05a6253893050e507ea98c8e",
-        "size": 118214574
+        "sha256": "a98dbc252039ed1ee94f60083832101f51efc17bf7fc644a6a1720b56b7398aa",
+        "size": 117657589
       },
       "config.x86_64": {
-        "sha256": "eda55321aebe3dc319b4a2f3976cb8b11bf54f66b8d65d9dba3ae63b229234e7",
-        "size": 196042445
+        "sha256": "2c4fc7a3549dcb7da3e9967164d8cbcbc12a9a2572f11898d1685fc403cf23fa",
+        "size": 193912591
       },
       "config.hdpi": {
-        "sha256": "5da1fabafd7f3bfca9326553e317a9ce860220ba5d611914f24500de2b481654",
-        "size": 6435427
+        "sha256": "3fc7c13eb5acd85d41315c3203f418c1aea017e11b527fb39649e218bb827995",
+        "size": 5150896
       },
       "config.xxhdpi": {
-        "sha256": "670ed5d18f3ee8668339b7f19669da1a3bf42360fcd9c641205c89e5845e465d",
-        "size": 9893714
+        "sha256": "67d25c8a64bfe81715bfc274d13446fc6cf490fb259a474e9c3f993e656a5fb1",
+        "size": 7826794
       },
       "config.de": {
-        "sha256": "c2be00dade6fe9700393e26e485b411c54f2865605bfa0c2e2a6b11642c08511",
+        "sha256": "a2d700a6cc1fef2f11213c9bc7cb3a4fecc6c1e6c25ccbc4b2fb6ec6517f2971",
         "size": 29081
       },
       "config.en": {
-        "sha256": "ef5af29a418ffd9bbf83a6093a6fdafddf44dfb36d3a5c3c2536ce72093f9af3",
+        "sha256": "4e1a113854c275836ff0da8126c67942370b7497fbe67512abfe9d314db18b31",
         "size": 45465
       }
     }

@@ -16,6 +16,8 @@ pub mod op;
 mod thumb;
 
 use std::{
+   borrow::Cow,
+   marker::PhantomData,
    ops::Range,
    sync::OnceLock,
 };
@@ -23,6 +25,7 @@ use std::{
 use phoenix_hook::{
    arm64::Insn,
    image::Image,
+   sorted,
 };
 
 pub use crate::index::op::{
@@ -41,13 +44,14 @@ use crate::{
 
 /// How far before a match a string literal can start. Rust merges literals
 /// into one blob, so code loads the start of the literal, not the match.
-const LITERAL_REACH: usize = 512;
+pub(crate) const LITERAL_REACH: usize = 512;
 
 /// The longest `&str` the string table records.
 const MAX_STR: usize = 4096;
 
-/// `(target << 32 | site)` as offsets from the image base, sorted.
-struct Refs(Vec<u64>);
+/// `(target << 32 | site)` as offsets from the image base, sorted. Borrowed
+/// only from [`Parts`], which live for good.
+struct Refs(Cow<'static, [u64]>);
 
 struct Tables {
    calls: Refs,
@@ -57,10 +61,52 @@ struct Tables {
 /// A `&'static str` stored in data: the slot holding its pointer, and the
 /// bytes it points at.
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub struct StrSlot {
    pub slot: usize,
    pub ptr:  usize,
    pub len:  usize,
+}
+
+/// Bumped when [`Parts`] or what its arrays hold changes.
+pub const PARTS_VERSION: u32 = 1;
+
+/// An [`Index`]'s tables as plain arrays, which cross between two copies of
+/// this crate built apart (Sunbird's and a native plugin library's) in one
+/// process. Addresses are absolute.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Parts {
+   /// [`PARTS_VERSION`]. Nothing else is read when it differs.
+   pub version:       u32,
+   /// The image's lowest address, which the references are offsets from.
+   pub base:          usize,
+   /// `[start, end)` of every function, sorted.
+   pub functions:     *const [usize; 2],
+   pub functions_len: usize,
+   /// Calls as `(target << 32 | site)` offsets from `base`, sorted.
+   pub calls:         *const u64,
+   pub calls_len:     usize,
+   /// Address loads, laid out as `calls`.
+   pub addrs:         *const u64,
+   pub addrs_len:     usize,
+   /// Every stored `&str`, sorted by `ptr`.
+   pub strs:          *const StrSlot,
+   pub strs_len:      usize,
+}
+
+/// The [`Parts`] of an index, valid while this lives.
+pub struct Shared<'ix> {
+   _spans: Vec<[usize; 2]>,
+   parts:  Parts,
+   _index: PhantomData<&'ix ()>,
+}
+
+impl Shared<'_> {
+   #[must_use]
+   pub const fn parts(&self) -> &Parts {
+      &self.parts
+   }
 }
 
 pub struct Index<'img> {
@@ -69,7 +115,7 @@ pub struct Index<'img> {
    functions: Vec<(usize, usize)>,
    base:      usize,
    tables:    OnceLock<Tables>,
-   strs:      OnceLock<Vec<StrSlot>>,
+   strs:      OnceLock<Cow<'static, [StrSlot]>>,
    registry:  OnceLock<Found<GatewayRegistry>>,
 }
 
@@ -80,6 +126,7 @@ impl<'img> Index<'img> {
    /// function starts, outline up to 12 instructions, and reach stubs past the
    /// 128 MB `bl` range through a one-instruction linker veneer.
    pub(crate) fn outlined(&self, target: usize, most: usize) -> Option<Vec<Step>> {
+      const LONGEST: usize = 48;
       if self.isa != Isa::Aarch64 {
          return None;
       }
@@ -87,7 +134,7 @@ impl<'img> Index<'img> {
          return self.outlined_elf(target, true);
       }
       let callee = self.function(target)?;
-      if callee.size() > most * 4 {
+      if callee.size() > LONGEST * 4 {
          return None;
       }
       let mut steps = op::decode(self.image, self.isa, target, callee.end);
@@ -98,6 +145,21 @@ impl<'img> Index<'img> {
          return None;
       }
       steps.truncate(end + 1);
+      if callee.size() > most * 4 && !borrows_frame(&steps) {
+         return None;
+      }
+      // Mach-O images past 128 MB reach a stub through a lone `b` branch
+      // island.
+      if let [
+         Step {
+            op: Op::Jump(tail), ..
+         },
+      ] = steps[..]
+         && tail != target
+         && let Some(stub) = self.outlined(tail, most)
+      {
+         return Some(stub);
+      }
       Some(steps)
    }
 
@@ -132,7 +194,15 @@ impl<'img> Index<'img> {
                return Some(steps);
             },
             Op::Call(_) | Op::Branch(_) => return None,
-            _ if step.writeback.is_some() => return None,
+            // Linux saves d8-d15 through a stub that moves `sp` and no general
+            // register.
+            _ if step.writeback.is_some()
+               && !(step.op == Op::Other
+                  && step.writes == 0
+                  && matches!(step.writeback, Some((31, _)))) =>
+            {
+               return None;
+            },
             _ => steps.push(step),
          }
       }
@@ -164,16 +234,29 @@ impl<'img> Index<'img> {
    /// A call target outside every listed function starts one, which ends at
    /// the next listed start.
    fn add_leaves(&mut self) {
-      let mut tables = self.build_tables(&self.functions);
-      let mut leaves = tables
-         .calls
-         .0
-         .iter()
-         .map(|&r| self.base + (r >> 32) as usize)
-         .filter(|&target| self.function(target).is_none() && self.image.is_code(target))
-         .collect::<Vec<usize>>();
-      leaves.sort_unstable();
-      leaves.dedup();
+      let tables = self.build_tables(&self.functions);
+      // The calls are sorted by target, so one walk along the sorted functions
+      // finds each target's function.
+      let (mut leaves, mut listed, mut previous) = (Vec::new(), 0, None);
+      for r in tables.calls.0.iter() {
+         let target = self.base + (r >> 32) as usize;
+         if previous.replace(target) == Some(target) {
+            continue;
+         }
+         while self
+            .functions
+            .get(listed)
+            .is_some_and(|&(start, _)| start <= target)
+         {
+            listed += 1;
+         }
+         let inside = listed
+            .checked_sub(1)
+            .is_some_and(|last| target < self.functions[last].1);
+         if !inside && self.image.is_code(target) {
+            leaves.push(target);
+         }
+      }
       let mut added = Vec::with_capacity(leaves.len());
       for (at, &start) in leaves.iter().enumerate() {
          let next_listed = self.functions[self
@@ -193,22 +276,24 @@ impl<'img> Index<'img> {
             added.push((start, end));
          }
       }
-      let more = self.build_tables(&added);
-      for (into, from) in [
-         (&mut tables.calls, more.calls),
-         (&mut tables.addrs, more.addrs),
-      ] {
-         into.0.extend(from.0);
-         into.0.sort_unstable();
+      if added.is_empty() {
+         drop(self.tables.set(tables));
+         return;
       }
+      let more = self.build_tables(&added);
+      let tables = Tables {
+         calls: Refs(Cow::Owned(sorted::join(vec![
+            tables.calls.0.into_owned(),
+            more.calls.0.into_owned(),
+         ]))),
+         addrs: Refs(Cow::Owned(sorted::join(vec![
+            tables.addrs.0.into_owned(),
+            more.addrs.0.into_owned(),
+         ]))),
+      };
       self.functions.extend(added);
       self.functions.sort_unstable();
       drop(self.tables.set(tables));
-   }
-
-   #[must_use]
-   pub const fn function_count(&self) -> usize {
-      self.functions.len()
    }
 
    /// The function holding `addr`.
@@ -223,6 +308,21 @@ impl<'img> Index<'img> {
          ix: self,
          start,
          end,
+      })
+   }
+
+   /// Whether `addr` starts a statically linked `memcpy` or `memmove`, which
+   /// PE arm64 builds call directly where ELF and Mach-O go through an import.
+   /// Its first block compares `x0 - x1` with the length to catch overlap.
+   #[must_use]
+   pub fn is_block_copy(&self, addr: usize) -> bool {
+      self.func(addr).is_ok_and(|func| {
+         func.steps().iter().take(8).any(|step| {
+            matches!(
+               step.native,
+               op::Native::Arm64(Insn::Other(word)) if word & 0xFFFF_FFE0 == 0xCB01_0000
+            )
+         })
       })
    }
 
@@ -265,11 +365,12 @@ impl<'img> Index<'img> {
          let target = u32::try_from(target.checked_sub(self.base)?).ok()?;
          Some(u64::from(target) << 32 | u64::from(site))
       };
-      let (mut calls, mut addrs) = (Vec::new(), Vec::new());
-      for (part_calls, part_addrs) in across(functions, |part| {
+      let (calls, addrs): (Vec<_>, Vec<_>) = across(functions, |part| {
          let (mut calls, mut addrs) = (Vec::new(), Vec::new());
+         let mut steps = Vec::new();
          for &(start, end) in part {
-            for step in op::decode(self.image, self.isa, start, end) {
+            op::decode_into(self.image, self.isa, start, end, usize::MAX, false, &mut steps);
+            for &step in &steps {
                match step.op {
                   Op::Call(target) => calls.extend(pack(step.at, target)),
                   Op::Jump(target) if !(start..end).contains(&target) => {
@@ -282,29 +383,124 @@ impl<'img> Index<'img> {
                }
             }
          }
+         calls.sort_unstable();
+         addrs.sort_unstable();
          (calls, addrs)
-      }) {
-         calls.extend(part_calls);
-         addrs.extend(part_addrs);
-      }
-      calls.sort_unstable();
-      addrs.sort_unstable();
+      })
+      .into_iter()
+      .unzip();
       Tables {
-         calls: Refs(calls),
-         addrs: Refs(addrs),
+         calls: Refs(Cow::Owned(sorted::join(calls))),
+         addrs: Refs(Cow::Owned(sorted::join(addrs))),
       }
-   }
-
-   /// How many calls and address loads the tables hold.
-   pub fn ref_counts(&self) -> (usize, usize) {
-      let tables = self.tables();
-      (tables.calls.0.len(), tables.addrs.0.len())
    }
 
    /// Builds the reference tables now, which every query below needs.
    pub fn warm(&self) {
       self.tables();
       self.strs();
+   }
+
+   /// Lends the index's tables as [`Parts`], for a native plugin library
+   /// with its own copy of this crate, which [`Index::from_parts`] reads.
+   #[must_use]
+   pub fn share(&self) -> Shared<'_> {
+      self.warm();
+      let spans = self
+         .functions
+         .iter()
+         .map(|&span| <[usize; 2]>::from(span))
+         .collect::<Vec<_>>();
+      let tables = self.tables();
+      let strs = self.strs();
+      let parts = Parts {
+         version:       PARTS_VERSION,
+         base:          self.base,
+         functions:     spans.as_ptr(),
+         functions_len: spans.len(),
+         calls:         tables.calls.0.as_ptr(),
+         calls_len:     tables.calls.0.len(),
+         addrs:         tables.addrs.0.as_ptr(),
+         addrs_len:     tables.addrs.0.len(),
+         strs:          strs.as_ptr(),
+         strs_len:      strs.len(),
+      };
+      Shared {
+         _spans: spans,
+         parts,
+         _index: PhantomData,
+      }
+   }
+
+   /// An index of `image` over tables another copy of this crate built and
+   /// lent through [`Index::share`]. Errs when they come from an incompatible
+   /// version or another image.
+   ///
+   /// # Safety
+   ///
+   /// `parts` came from [`Index::share`] on an index of `image`, in this
+   /// process, and the [`Shared`] holding them is never dropped.
+   pub unsafe fn from_parts(
+      image: &'img Image<'img>,
+      isa: Isa,
+      parts: &'static Parts,
+   ) -> Found<Self> {
+      /// # Safety
+      ///
+      /// `ptr` holds `len` `T`s for good, or `len` is 0.
+      const unsafe fn slice<T>(ptr: *const T, len: usize) -> &'static [T] {
+         if len == 0 || ptr.is_null() {
+            return &[];
+         }
+         // SAFETY: the caller's.
+         unsafe { std::slice::from_raw_parts(ptr, len) }
+      }
+      if parts.version != PARTS_VERSION {
+         return Err(format!(
+            "the index is version {}, this copy reads {PARTS_VERSION}",
+            parts.version
+         ));
+      }
+      let base = image
+         .segments
+         .iter()
+         .map(|segment| segment.addr)
+         .min()
+         .unwrap_or(0);
+      if parts.base != base {
+         return Err(format!(
+            "the index covers {:#x}, not this image at {base:#x}",
+            parts.base
+         ));
+      }
+      // SAFETY: `share` laid these arrays out with these lengths, and they
+      // are never freed.
+      let (functions, calls, addrs, strs) = unsafe {
+         (
+            slice(parts.functions, parts.functions_len),
+            slice(parts.calls, parts.calls_len),
+            slice(parts.addrs, parts.addrs_len),
+            slice(parts.strs, parts.strs_len),
+         )
+      };
+      let index = Self {
+         image,
+         isa,
+         functions: functions
+            .iter()
+            .map(|&span| <(usize, usize)>::from(span))
+            .collect(),
+         base,
+         tables: OnceLock::new(),
+         strs: OnceLock::new(),
+         registry: OnceLock::new(),
+      };
+      drop(index.tables.set(Tables {
+         calls: Refs(Cow::Borrowed(calls)),
+         addrs: Refs(Cow::Borrowed(addrs)),
+      }));
+      drop(index.strs.set(Cow::Borrowed(strs)));
+      Ok(index)
    }
 
    /// `(site, target)` for every reference in `refs` landing in `targets`.
@@ -335,9 +531,29 @@ impl<'img> Index<'img> {
       )
    }
 
+   /// [`Index::loaders`] with each arm64 outlined stub replaced by its
+   /// callers, as ELF builds outline a load with the call it feeds.
+   #[must_use]
+   pub fn flat_loaders(&self, targets: Range<usize>) -> Funcs<'_> {
+      let sites = self.loaders(targets).into_iter().flat_map(|func| {
+         if self.outlined(func.start, 12).is_some() {
+            self.call_sites(func.start)
+         } else {
+            vec![func.start]
+         }
+      });
+      self.funcs(sites.collect::<Vec<_>>())
+   }
+
    /// The sites that load an address in `targets`, with the address.
    pub fn loads_of(&self, targets: Range<usize>) -> Vec<(usize, usize)> {
       self.range(&self.tables().addrs, targets).collect()
+   }
+
+   /// Every call and every tail jump out of a function, `(site, target)`,
+   /// sorted by target.
+   pub fn all_calls(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+      self.range(&self.tables().calls, 0..usize::MAX)
    }
 
    /// The call sites of `callee`.
@@ -359,10 +575,20 @@ impl<'img> Index<'img> {
             Isa::X86_64 { .. } => 15,
          };
       let starts = across(&self.functions, |part| {
+         let mut head = Vec::new();
          part
             .iter()
             .filter(|&&(start, end)| {
-               keep(&op::decode_head(self.image, self.isa, start, end.min(start + bytes), steps))
+               op::decode_into(
+                  self.image,
+                  self.isa,
+                  start,
+                  end.min(start + bytes),
+                  steps,
+                  true,
+                  &mut head,
+               );
+               keep(&head)
             })
             .map(|&(start, _)| start)
             .collect::<Vec<_>>()
@@ -373,10 +599,10 @@ impl<'img> Index<'img> {
       self.funcs(starts)
    }
 
-   /// Where `needle` sits in any segment.
+   /// Where the string or constant `needle` sits, per [`Image::find_data`].
    #[must_use]
    pub fn text(&self, needle: &[u8]) -> Vec<usize> {
-      self.image.find_bytes(needle)
+      self.image.find_data(needle)
    }
 
    /// The functions that load the string literal holding `needle`. Each hit
@@ -437,7 +663,7 @@ impl<'img> Index<'img> {
             }
          }
          found.sort_unstable_by_key(|slot| (slot.ptr, slot.slot));
-         found
+         Cow::Owned(found)
       })
    }
 
@@ -683,7 +909,8 @@ impl<'ix> Func<'ix> {
 
    /// [`Func::steps`] with each arm64 outlined stub's instructions in place of
    /// the call or tail jump to it. A stub a call reaches that ends in `b T`
-   /// becomes a call to `T`, and one ending in `ret` returns to the caller.
+   /// becomes a call to `T`, one ending in `br xN` a call through `xN`, and one
+   /// ending in `ret` returns to the caller.
    /// macOS setters open with a 7-instruction stub saving their arguments.
    #[must_use]
    pub fn flat_steps(&self) -> Vec<Step> {
@@ -707,6 +934,9 @@ impl<'ix> Func<'ix> {
                Op::Jump(tail) if called => last.op = Op::Call(tail),
                Op::Ret if called => {
                   stub.pop();
+               },
+               _ if called && let Native::Arm64(Insn::Br { rn }) = last.native => {
+                  last.native = Native::Arm64(Insn::Blr { rn });
                },
                _ => {},
             }
@@ -740,16 +970,26 @@ impl<'ix> Func<'ix> {
    /// here replaced by the stub's own callers.
    #[must_use]
    pub fn flat_callers(&self) -> Funcs<'ix> {
-      let sites = self.ix.call_sites(self.start).into_iter().flat_map(|site| {
-         let stub = self.ix.function(site).filter(|caller| {
-            self
-               .ix
-               .outlined(caller.start, 12)
-               .is_some_and(|steps| steps.last().map(|step| step.op) == Some(Op::Jump(self.start)))
-         });
-         stub.map_or_else(|| vec![site], |stub| self.ix.call_sites(stub.start))
-      });
-      self.ix.funcs(sites)
+      self.ix.funcs(self.flat_call_sites())
+   }
+
+   /// The sites calling this function, each arm64 outlined stub that ends in
+   /// a jump here standing for the stub's own call sites.
+   #[must_use]
+   pub fn flat_call_sites(&self) -> Vec<usize> {
+      self
+         .ix
+         .call_sites(self.start)
+         .into_iter()
+         .flat_map(|site| {
+            let stub = self.ix.function(site).filter(|caller| {
+               self.ix.outlined(caller.start, 12).is_some_and(|steps| {
+                  steps.last().map(|step| step.op) == Some(Op::Jump(self.start))
+               })
+            });
+            stub.map_or_else(|| vec![site], |stub| self.ix.call_sites(stub.start))
+         })
+         .collect()
    }
 
    /// The function after this one in the image.
@@ -836,5 +1076,88 @@ impl<'ix> IntoIterator for Funcs<'ix> {
 
    fn into_iter(self) -> Self::IntoIter {
       self.list.into_iter()
+   }
+}
+
+/// Whether `steps` address memory through a callee-saved register before
+/// writing it, which only code running in its caller's frame does. Longer
+/// Mach-O stubs move whole values this way.
+fn borrows_frame(steps: &[Step]) -> bool {
+   const CALLEE_SAVED: u32 = 0x1FF8_0000;
+   let mut written = 0_u32;
+   steps.iter().any(|step| {
+      let base = match step.op {
+         Op::Load { base, .. }
+         | Op::Store { base, .. }
+         | Op::LoadPair { base, .. }
+         | Op::StorePair { base, .. }
+         | Op::Offset { base, .. } => Some(base),
+         _ => None,
+      };
+      let borrowed = base.is_some_and(|base| CALLEE_SAVED & !written & 1 << base != 0);
+      written |= step.writes;
+      borrowed
+   })
+}
+
+#[cfg(test)]
+mod share_tests {
+   use std::borrow::Cow;
+
+   use phoenix_hook::image::{
+      Format,
+      Image,
+      Segment,
+   };
+
+   use super::*;
+
+   /// A code segment and a data segment holding one `&str` to "hello".
+   fn image() -> Image<'static> {
+      const BASE: usize = 0x1000;
+      const TEXT: usize = BASE + 0x100;
+      let mut data = Vec::new();
+      data.extend_from_slice(&TEXT.to_le_bytes());
+      data.extend_from_slice(&5usize.to_le_bytes());
+      let mut text = vec![0xC3u8; 0x100];
+      text.extend_from_slice(b"hello");
+      Image {
+         path:            "test".to_owned(),
+         format:          Format::Elf,
+         build_id:        None,
+         segments:        vec![
+            Segment {
+               addr:       BASE,
+               bytes:      Cow::Owned(text),
+               executable: true,
+               writable:   false,
+            },
+            Segment {
+               addr:       0x4000,
+               bytes:      Cow::Owned(data),
+               executable: false,
+               writable:   false,
+            },
+         ],
+         eh_frame_hdr:    None,
+         arm_exidx:       None,
+         pdata:           None,
+         pointer_width:   size_of::<usize>(),
+         function_starts: None,
+         data_hits:       phoenix_hook::image::DataHits::default(),
+      }
+   }
+
+   #[test]
+   fn an_index_rebuilt_from_its_parts_holds_the_same_tables() {
+      let image = Box::leak(Box::new(image()));
+      let index = Box::leak(Box::new(Index::new(image, Isa::HOST)));
+      let shared = Box::leak(Box::new(index.share()));
+      // SAFETY: the parts come from an index of `image` and are never freed.
+      let copy = unsafe { Index::from_parts(image, Isa::HOST, shared.parts()) }.unwrap();
+      assert_eq!(copy.strs().len(), 1);
+      assert_eq!(copy.strs()[0].ptr, index.strs()[0].ptr);
+      assert_eq!(copy.functions, index.functions);
+      assert_eq!(copy.base, index.base);
    }
 }

@@ -59,6 +59,7 @@ names! {
       Ready = "READY",
       ReadySupplemental = "READY_SUPPLEMENTAL",
       UserUpdate = "USER_UPDATE",
+      UserSettingsProtoUpdate = "USER_SETTINGS_PROTO_UPDATE",
       MessageCreate = "MESSAGE_CREATE",
       MessageUpdate = "MESSAGE_UPDATE",
       MessageDelete = "MESSAGE_DELETE",
@@ -74,6 +75,11 @@ names! {
       RelationshipUpdate = "RELATIONSHIP_UPDATE",
       RelationshipRemove = "RELATIONSHIP_REMOVE",
       TypingStart = "TYPING_START",
+      VoiceStateUpdate = "VOICE_STATE_UPDATE",
+      VoiceStateUpdateBatch = "VOICE_STATE_UPDATE_BATCH",
+      PassiveUpdateV2 = "PASSIVE_UPDATE_V2",
+      CallCreate = "CALL_CREATE",
+      CallDelete = "CALL_DELETE",
    }
 }
 
@@ -89,15 +95,49 @@ names! {
       NoAfkMove = "no-afk-move",
       /// Avatars opened in the media viewer can be copied and saved.
       SaveAvatars = "save-avatars",
+      /// Images, image links and videos offer Discord's native GIF favorite
+      /// star: inline on Windows and x86-64 Linux, in the media viewer on
+      /// Android.
+      FavoriteMedia = "favorite-media",
       CollapseChannels = "collapse-channels",
+      /// Profile popouts draw every role in their list, not just the ones that fit.
+      ExpandProfileRoles = "expand-profile-roles",
       /// Forwarding to one destination keeps the current channel open.
       StayAfterForward = "stay-after-forward",
+      /// Stops F1 from opening Discord's help page.
+      NoF1 = "no-f1",
+      /// A clicked mention of someone Discord has not loaded fetches their
+      /// profile in place of "You don't have access to this link". Desktop
+      /// opens the profile popout, which fetches it. Mobile fetches it and
+      /// hands it to response hooks, so the mention can redraw.
+      OpenUnloadedUsers = "open-unloaded-users",
       NoHaptics = "no-haptics",
       SpotifyKeepPlayingInVoice = "spotify-keep-playing-in-voice",
       SpotifyKeepActivityWhenIdle = "spotify-keep-activity-when-idle",
       /// Go Live offers its Nitro and boost tiers (1080p, 1440p, Source, 60 FPS).
       UnlockStreamQuality = "unlock-stream-quality",
+      /// Wheel scrolling in the message and DM lists goes as far per line as in Settings,
+      /// following Discord's zoom. Linux only.
+      WheelLineHeight = "wheel-line-height",
+      /// New and deleted messages appear and disappear without fading.
+      /// x86-64 only.
+      NoAnimationMessageFade = "no-animation-message-fade",
    }
+}
+
+/// The `tweaks.take` name that shows `count` quick reactions (1 to 20) in
+/// Desktop's message hover bar in place of 3.
+#[must_use]
+pub fn quick_reactions(count: u8) -> String {
+   format!("quick-reactions-{count}")
+}
+
+/// The `tweaks.take` name that plays Discord's own sounds (notifications,
+/// calls, mutes, not voice or video) at `percent` (0 to 100) of their volume
+/// on Desktop. The lowest any plugin holds wins.
+#[must_use]
+pub fn sound_volume(percent: u8) -> String {
+   format!("sound-volume-{percent}")
 }
 
 names! {
@@ -129,8 +169,11 @@ names! {
    /// Places `ui.mount` puts a node, by name.
    Slot {
       ComposerActions = "composer-actions",
+      /// The account row at the foot of the channel list, ahead of Mute, on Desktop.
+      AccountActions = "account-actions",
       HeaderActions = "header-actions",
       ServerList = "server-list",
+      GifPicker = "gif-picker",
       SettingsPage = "settings-page",
    }
 }

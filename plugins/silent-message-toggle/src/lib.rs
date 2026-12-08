@@ -15,7 +15,10 @@ use sunbird::plugin::{
       Route,
    },
    discord_write::intercept_requests,
-   entities::Body,
+   entities::{
+      Body,
+      MessageFlags,
+   },
    messages::{
       SendHook,
       hook_send,
@@ -42,8 +45,6 @@ struct Options {
    )]
    prefix: String,
 }
-
-const SUPPRESS_NOTIFICATIONS: u64 = 1 << 12;
 
 thread_local! {
    static NEXT_SILENT: Cell<bool> = const { Cell::new(false) };
@@ -110,7 +111,7 @@ impl Plugin for SilentMessageToggle {
          return discord_write_handler::RequestVerdict::Keep;
       }
       for message in body.messages() {
-         let _ = message.set_flags(message.flags() | SUPPRESS_NOTIFICATIONS);
+         let _ = message.set_flags(message.flags() | MessageFlags::SUPPRESS_NOTIFICATIONS);
       }
       discord_write_handler::RequestVerdict::Keep
    }
