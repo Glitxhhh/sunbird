@@ -5,7 +5,9 @@ use crate::{
    index::{
       Index,
       Isa,
+      LITERAL_REACH,
       Op,
+      Step,
       Value,
       flow::{
          Regs,
@@ -31,6 +33,28 @@ pub fn composer_buttons(ix: &Index<'_>) -> Found<usize> {
       .map(|func| func.start)
 }
 
+/// The emoji button's render when it is its own component, as from build
+/// 101321, with the bar's signature. `None` while `bar` names the emoji
+/// button's wrapper itself.
+pub fn composer_emoji(ix: &Index<'_>, bar: usize) -> Found<Option<usize>> {
+   let wrappers = ix.literal(b"emoji-tooltip");
+   if wrappers.iter().any(|func| func.start == bar) {
+      return Ok(None);
+   }
+   // Its tooltip key is pooled behind other text on macOS, so any load
+   // reaching the key counts, not only the closest literal start.
+   let labels = ix.funcs(
+      ix.text(b"CHAT_INPUT_BUTTON_INSERT_EMOJI")
+         .into_iter()
+         .flat_map(|hit| ix.loads_of(hit.saturating_sub(LITERAL_REACH)..hit + 1))
+         .map(|(site, _)| site),
+   );
+   wrappers
+      .and(&labels)
+      .one("composer emoji button")
+      .map(|func| Some(func.start))
+}
+
 /// The branch that leaves the composer's Nitro gift button out, and the
 /// patch jumping there unconditionally.
 ///
@@ -45,8 +69,9 @@ pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
    const BLOCK: usize = 128;
    /// How far before the `None` store the skipped button may end.
    const SKIP: usize = 0x20;
-   /// How many steps after the `Some` store its jump may come.
-   const GAP: usize = 3;
+   /// How many steps after the `Some` store its jump may come, past the
+   /// register loads 101557 makes on Windows between them.
+   const GAP: usize = 6;
    // Windows build gb71ec80 pools the id without a NUL, so `literal` misses it.
    let ids = ix
       .text(b"gift-button.wrap")
@@ -92,10 +117,74 @@ pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
          }
       })
       .ok_or("gift button stores no Some")?;
-   let none = steps
+   let none = none_store(ix, &steps, &regs, after)?;
+   let skips = |target: usize| (none.saturating_sub(SKIP)..=none).contains(&target);
+   let first = steps
+      .iter()
+      .take_while(|step| step.at < none)
+      .position(|step| matches!(step.op, Op::Branch(target) if skips(target)))
+      .ok_or_else(|| format!("no branch skips the gift button before {none:#x}"))?;
+   let Op::Branch(target) = steps[first].op else {
+      return Err("the gift button skip is no branch".to_owned());
+   };
+   let site = steps[first].at;
+   if let Isa::X86_64 { .. } = ix.isa {
+      // From 101557 Linux tests three flags in a row, each skipping the button
+      // with its own `jne`, and any of them taken always skips it.
+      let patchable = |at: usize| ix.image.read(at, 2) == Some(&[0x0F, 0x85][..]) && at % 8 != 7;
+      let jne = steps[first..]
+         .iter()
+         .take_while(|step| {
+            !matches!(step.op, Op::Branch(to) | Op::Jump(to) if to != target)
+               && !matches!(step.op, Op::Call(_) | Op::Ret)
+         })
+         .filter(|step| step.op == Op::Branch(target))
+         .map(|step| step.at)
+         .find(|&at| patchable(at))
+         .ok_or_else(|| format!("the gift button branch at {site:#x} is no patchable jne"))?;
+      return CodePatch::at(ix, jne, &[0x90, 0xE9]);
+   }
+   let delta = target.cast_signed() - site.cast_signed();
+   if delta % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&delta) {
+      return Err(format!("gift button branch at {site:#x} out of B range"));
+   }
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "checked 26-bit signed word offset"
+   )]
+   let jump = 0x1400_0000 | (((delta >> 2) as u32) & 0x03FF_FFFF);
+   CodePatch::at(ix, site, &jump.to_le_bytes())
+}
+
+/// The `None` store, a zero stored to the stack, that ends just before the
+/// `Some` branch's jump target `after`.
+fn none_store(ix: &Index<'_>, steps: &[Step], regs: &[Regs], after: usize) -> Found<usize> {
+   /// How many register loads may sit between the store and the jump's
+   /// target, where Windows 2.0.100825 reloads a register, 2.0.101321
+   /// zeroes one and 2.0.101557's macOS x64 also spills one.
+   const RELOADS: usize = 3;
+   let end = steps
       .iter()
       .position(|step| step.at + usize::from(step.len) == after)
-      .filter(|&index| {
+      .ok_or_else(|| format!("gift button jumps to {after:#x}, between steps"))?;
+   (end.saturating_sub(RELOADS)..=end)
+      .rev()
+      .take_while(|&index| {
+         index == end
+            || (index + 1..=end).all(|later| {
+               match steps[later].op {
+                  Op::Load { .. } | Op::Imm { .. } => true,
+                  Op::Store {
+                     value: Value::Reg(_),
+                     base,
+                     ..
+                  } => matches!(regs[later][usize::from(base)], Val::Stack(_)),
+                  _ => false,
+               }
+            })
+      })
+      .find(|&index| {
          let (base, size) = match steps[index].op {
             Op::Store {
                value, base, size, ..
@@ -112,36 +201,5 @@ pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
          size == 8 && matches!(regs[index][usize::from(base)], Val::Stack(_))
       })
       .map(|index| steps[index].at)
-      .ok_or_else(|| format!("gift button jumps to {after:#x}, after no None store"))?;
-   let (site, target) = steps
-      .iter()
-      .take_while(|step| step.at < none)
-      .find_map(|step| {
-         match step.op {
-            Op::Branch(target) if (none.saturating_sub(SKIP)..=none).contains(&target) => {
-               Some((step.at, target))
-            },
-            _ => None,
-         }
-      })
-      .ok_or_else(|| format!("no branch skips the gift button before {none:#x}"))?;
-   if let Isa::X86_64 { .. } = ix.isa {
-      if ix.image.read(site, 2) != Some(&[0x0F, 0x85][..]) || site % 8 == 7 {
-         return Err(format!(
-            "the gift button branch at {site:#x} is no patchable jne"
-         ));
-      }
-      return CodePatch::at(ix, site, &[0x90, 0xE9]);
-   }
-   let delta = target.cast_signed() - site.cast_signed();
-   if delta % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&delta) {
-      return Err(format!("gift button branch at {site:#x} out of B range"));
-   }
-   #[expect(
-      clippy::cast_possible_truncation,
-      clippy::cast_sign_loss,
-      reason = "checked 26-bit signed word offset"
-   )]
-   let jump = 0x1400_0000 | (((delta >> 2) as u32) & 0x03FF_FFFF);
-   CodePatch::at(ix, site, &jump.to_le_bytes())
+      .ok_or_else(|| format!("gift button jumps to {after:#x}, after no None store"))
 }

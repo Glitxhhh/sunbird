@@ -48,6 +48,8 @@ pub struct ThemeFile {
    pub name:        String,
    pub description: Option<String>,
    pub author:      Option<String>,
+   /// Whether it gives settings with `@param` tags.
+   pub settings:    bool,
 }
 
 /// `*.theme.css` and `*.theme.json` files in `dir`, named by their metadata.
@@ -61,9 +63,25 @@ pub fn list(dir: &Path) -> Vec<ThemeFile> {
             name:        entry.meta.name,
             description: entry.meta.description,
             author:      entry.meta.author,
+            settings:    !entry.meta.params.is_empty(),
          }
       })
       .collect()
+}
+
+/// Opens the file at `path` in the system's text editor (`open -t` on macOS,
+/// the `.css` handler elsewhere), waiting like [`open_dir`].
+pub fn edit_file(path: &Path) {
+   let mut opener = if cfg!(windows) {
+      std::process::Command::new("explorer")
+   } else if cfg!(target_os = "macos") {
+      let mut open = std::process::Command::new("open");
+      open.arg("-t");
+      open
+   } else {
+      std::process::Command::new("xdg-open")
+   };
+   let _ = opener.arg(path).status();
 }
 
 /// Opens `dir` in the file manager. It waits for the opener, which exits once

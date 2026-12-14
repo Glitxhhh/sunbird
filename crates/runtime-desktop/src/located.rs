@@ -63,7 +63,14 @@ use phoenix_sigs::{
       },
       commands::{
          self,
-         Commands,
+         BuiltinChoices,
+         BuiltinCode,
+         BuiltinLookup,
+         BuiltinRun,
+         BuiltinSections,
+         BuiltinTable,
+         Callee,
+         OptionLayout,
       },
       counts::{
          self,
@@ -105,6 +112,7 @@ use phoenix_sigs::{
       },
       menu::{
          self,
+         MarkRead,
          MessageMenu,
          SubmenuLayout,
          TargetMenus,
@@ -251,6 +259,9 @@ pub static GPUI: Locator<Gpui> = Locator::new("locate::gpui::gpui", |ix| gpui::g
 #[cfg(any(x86_desktop, arm64_desktop))]
 pub static COMPOSER_INPUT: Locator<gpui::composer_input::ComposerInput> =
    Locator::new("gpui::composer_input", |ix| gpui::composer_input::locate(ix));
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub static RICH_TEXT_FOCUS: Locator<gpui::composer_input::RichTextFocus> =
+   Locator::new("gpui::composer_input::focus", |ix| gpui::composer_input::focus(ix));
 pub static GPUI_LAYOUTS: Locator<GpuiLayout> = Locator::new("gpui_layout::gpui_layouts", |ix| {
    gpui_layout::gpui_layouts(ix, &GPUI.get(ix)?)
 });
@@ -264,6 +275,9 @@ pub static VIEW_NOTIFY: Locator<gpui::ViewNotify> =
 #[cfg(any(x86_desktop, target_os = "macos"))]
 pub static APP_BORROW: Locator<gpui::AppBorrow> =
    Locator::new("gpui::app_borrow", |ix| gpui::app_borrow(ix));
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub static KEYSTROKE_DISPATCH: Locator<gpui::KeystrokeDispatch> =
+   Locator::new("gpui::keystroke_dispatch", |ix| gpui::keystroke_dispatch(ix));
 #[cfg(all(target_os = "linux", x86_desktop))]
 pub static LINUX_EVENT_LOOP: Locator<gpui::LinuxEventLoop> =
    Locator::new("gpui::linux_event_loop", |ix| gpui::linux_event_loop(ix));
@@ -293,15 +307,73 @@ pub static WAYLAND_FRAME: Locator<locate::WaylandFrame> =
 pub static SUBMENU: Locator<SubmenuLayout> = Locator::new("menu::submenu", |ix| menu::submenu(ix));
 pub static MANA_THEME: Locator<ManaTheme> =
    Locator::new("mana_theme::mana_theme", |ix| mana_theme::mana_theme(ix));
+pub static ELEMENT_LAYOUT: Locator<locate::elements::ElementLayout> =
+   Locator::new("elements::element_layout", |ix| locate::elements::element_layout(ix));
+pub static ELEMENT_STYLES: Locator<locate::elements::ElementStyles> =
+   Locator::new("elements::element_styles", |ix| {
+      let layouts = GPUI_LAYOUTS.get(ix)?;
+      // The names and arguments `gpui::locate_svg` and `locate_img` save these under.
+      let svg = get("svg::svg_builders", || locate::svg::svg_builders(ix))?;
+      let img = get("image::img_builders", || {
+         locate::image::img_builders(ix, &layouts.div)
+      })?;
+      locate::elements::element_styles(ix, &GPUI.get(ix)?, &layouts, &svg, &img)
+   });
+pub static ELEMENT_NODES: Locator<locate::elements::NodeLayout> =
+   Locator::new("elements::node_layout", |ix| locate::elements::node_layout(ix));
+pub static ELEMENT_SVG: Locator<locate::svg::SvgLayout> = Locator::new("svg::svg_layout", |ix| {
+   locate::svg::svg_layout(
+      ix,
+      &get("svg::svg_builders", || locate::svg::svg_builders(ix))?,
+   )
+});
+pub static ELEMENT_PAINTS: Locator<locate::paint::Paints> =
+   Locator::new("paint::paints", |ix| locate::paint::paints(ix));
 pub static SCENE_DRAW: Locator<SceneDraw> =
    Locator::new("mana_theme::scene_draw", |ix| mana_theme::scene_draw(ix));
-#[cfg(x86_desktop)]
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub static WINDOW_FRAMES: Locator<phoenix_sigs::locate::frames::WindowFrames> =
    Locator::new("frames::window_frames", |ix| {
       phoenix_sigs::locate::frames::window_frames(ix)
    });
-pub static COMMANDS: Locator<Commands> =
-   Locator::new("commands::commands", |ix| commands::commands(ix));
+pub static MARK_READ: Locator<MarkRead> = Locator::new("menu::mark_read", |ix| menu::mark_read(ix));
+pub static USER_SETTINGS_SET: Locator<usize> =
+   Locator::new("settings::user_settings_set", |ix| {
+      phoenix_sigs::locate::settings::user_settings_set(ix)
+   });
+pub static BUILTIN_TABLE: Locator<BuiltinTable> =
+   Locator::new("commands::builtin_table", |ix| commands::builtin_table(ix));
+pub static BUILTIN_CODE: Locator<BuiltinCode> = Locator::new("commands::builtin_code", |ix| {
+   commands::builtin_code(ix, &BUILTIN_TABLE.get(ix)?)
+});
+pub static SUBMIT: Locator<Callee> = Locator::new("commands::submit", |ix| commands::submit(ix));
+pub static BUILTIN_RUN: Locator<BuiltinRun> = Locator::new("commands::builtin_run", |ix| {
+   commands::builtin_run(ix, &BUILTIN_CODE.get(ix)?)
+});
+pub static BUILTIN_LOOKUP: Locator<BuiltinLookup> =
+   Locator::new("commands::builtin_lookup", |ix| {
+      commands::builtin_lookup(
+         ix,
+         &BUILTIN_TABLE.get(ix)?,
+         &BUILTIN_RUN.get(ix)?,
+         SUBMIT.get(ix)?,
+      )
+   });
+pub static BUILTIN_ANALYTICS: Locator<Callee> = Locator::new("commands::builtin_analytics", |ix| {
+   commands::builtin_analytics(ix, &BUILTIN_LOOKUP.get(ix)?)
+});
+pub static BUILTIN_CHOICES: Locator<BuiltinChoices> =
+   Locator::new("commands::builtin_choices", |ix| {
+      commands::builtin_choices(ix, &BUILTIN_CODE.get(ix)?)
+   });
+pub static BUILTIN_OPTIONS: Locator<OptionLayout> =
+   Locator::new("commands::builtin_option_layout", |ix| {
+      commands::builtin_option_layout(ix, &BUILTIN_CHOICES.get(ix)?)
+   });
+pub static BUILTIN_SECTIONS: Locator<BuiltinSections> =
+   Locator::new("commands::builtin_sections", |ix| {
+      commands::builtin_sections(ix, &BUILTIN_TABLE.get(ix)?, &BUILTIN_CODE.get(ix)?)
+   });
 pub static GUILD_AFK: Locator<GuildAfk> =
    Locator::new("call_idle::guild_afk", |ix| call_idle::guild_afk(ix));
 pub static VIEWS: Locator<Views> = Locator::new("views::views", |ix| views::views(ix));
@@ -323,8 +395,14 @@ pub static AUTOCOMPLETE: Locator<Autocomplete> =
    Locator::new("autocomplete::autocomplete", |ix| autocomplete::autocomplete(ix));
 pub static PENDING_COUNTS: Locator<PendingCounts> =
    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
+pub static UNREAD_BADGE: Locator<locate::CodePatch> =
+   Locator::new("badge::unread_badge", |ix| {
+      phoenix_sigs::locate::badge::unread_badge(ix)
+   });
 pub static SELECTABLE: Locator<Selectable> =
    Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
+pub static SELECTION_COPY: Locator<usize> =
+   Locator::new("selectable::copy_selection", |ix| selectable::copy_selection(ix));
 pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
 pub static RAIL_ITEM: Locator<usize> = Locator::new("rail::item", |ix| rail::item(ix));
 pub static DISMISS_STACK: Locator<DismissStack> =
@@ -339,16 +417,28 @@ pub static STREAM_QUALITY: Locator<StreamQuality> =
    Locator::new("stream::stream_quality", |ix| stream::stream_quality(ix));
 pub static SERVER_TOOLTIP: Locator<Tooltip> =
    Locator::new("server_tooltip::tooltip", |ix| server_tooltip::tooltip(ix));
+pub static HEADER: Locator<locate::header::MessageHeader> =
+   Locator::new("header::message_header", |ix| locate::header::message_header(ix));
+/// Read before the arm64 header hooks rewrite `child_node` and the producer.
+pub static HEADER_TEXT: Locator<locate::header::NodeText> =
+   Locator::new("header::node_text", |ix| {
+      locate::header::node_text(ix, &HEADER.get(ix)?)
+   });
+#[cfg(x86_desktop)]
+pub static NAME_STYLE: Locator<locate::header::NameStyle> =
+   Locator::new("header::name_style", |ix| {
+      locate::header::name_style(ix, &HEADER.get(ix)?)
+   });
 pub static MESSAGE_ROW: Locator<MessageRow> =
    Locator::new("message::message_row", |ix| message::message_row(ix));
 pub static SCALE_FADE: Locator<ScaleFade> =
    Locator::new("scale_fade::scale_fade", |ix| scale_fade::scale_fade(ix));
 pub static FOLDER_GRID: Locator<locate::folder_icon::FolderGrid> =
    Locator::new("folder_icon::folder_grid", |ix| {
-      let interactivity = GPUI_LAYOUTS.get(ix)?.div.interactivity_size;
+      let div = GPUI_LAYOUTS.get(ix)?.div;
       // The name and arguments `gpui::locate_img` saves this under.
       let img = get("image::img_builders", || {
-         locate::image::img_builders(ix, interactivity)
+         locate::image::img_builders(ix, &div)
       })?;
       locate::folder_icon::folder_grid(ix, img.new)
    });
@@ -369,6 +459,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &VIEW_NOTIFY,
       #[cfg(any(x86_desktop, target_os = "macos"))]
       &APP_BORROW,
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      &KEYSTROKE_DISPATCH,
       #[cfg(all(target_os = "linux", x86_desktop))]
       &LINUX_EVENT_LOOP,
       &MESSAGE_CONTEXT_MENU,
@@ -382,12 +474,21 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &SUBMENU,
       &BUILD_EXPIRY,
       &MANA_THEME,
-      &COMMANDS,
+      &MARK_READ,
+      &BUILTIN_TABLE,
+      &BUILTIN_CODE,
+      &SUBMIT,
+      &BUILTIN_RUN,
+      &BUILTIN_LOOKUP,
+      &BUILTIN_ANALYTICS,
+      &BUILTIN_CHOICES,
+      &BUILTIN_OPTIONS,
+      &BUILTIN_SECTIONS,
       &GUILD_AFK,
       &VIEWS,
       &PANE_COMMANDS,
       &SCENE_DRAW,
-      #[cfg(x86_desktop)]
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
       &WINDOW_FRAMES,
       &AVATAR_VIEWER,
       &FAVORITE_MEDIA,
@@ -398,7 +499,9 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(x86_desktop)]
       &AUTOCOMPLETE,
       &PENDING_COUNTS,
+      &UNREAD_BADGE,
       &SELECTABLE,
+      &SELECTION_COPY,
       &RAIL_ITEM,
       &DISMISS_STACK,
       &CHANNEL_SIDEBAR,
@@ -406,6 +509,10 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &SERVER_TOOLTIP,
       #[cfg(x86_desktop)]
       &MESSAGE_ROW,
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      &HEADER_TEXT,
+      #[cfg(x86_desktop)]
+      &NAME_STYLE,
       // Reads the server list entry's body, which `server_list` hooks.
       &FOLDER_GRID,
    ];

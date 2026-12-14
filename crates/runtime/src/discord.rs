@@ -12,6 +12,7 @@ use std::{
       HashMap,
       VecDeque,
    },
+   mem,
    sync::{
       Arc,
       Condvar,
@@ -48,7 +49,7 @@ pub const AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, flub::Error)]
 pub enum DiscordError {
-   #[error("Phoenix has not made an API request yet, so there is no session")]
+   #[error("Phoenix has not made an API request as this account yet, so there is no session")]
    NoSession,
    #[error("{path}: not a path under the API base")]
    Path { path: String },
@@ -70,40 +71,16 @@ pub enum DiscordError {
    Declined,
    #[error("phoenix has not started")]
    NotStarted,
-   #[error("this client has no command layer, or no account has signed in yet")]
-   NoCommands,
-   #[error("{name} waits on Discord's async runtime, which plugins cannot run yet")]
-   CommandPending { name: String },
-   #[error("{name}: {message}")]
-   Command { name: String, message: String },
-}
-
-/// libdiscord's named command `name` with `args` (a JSON object), through
-/// the client's own command runner. Returns the command's `ok` value as JSON.
-pub fn command(name: &str, args: &str) -> Result<String, DiscordError> {
-   #[derive(serde::Deserialize)]
-   #[serde(untagged)]
-   enum Reply {
-      Ok { ok: serde_json::Value },
-      Err { error: String },
-   }
-   let failed = |message: String| {
-      DiscordError::Command {
-         name: name.to_owned(),
-         message,
-      }
-   };
-   let mut request = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(args)
-      .map_err(|err| failed(format!("arguments are not a JSON object: {err}")))?;
-   request.insert("type".to_owned(), name.into());
-   let reply = crate::platform()
-      .ok_or(DiscordError::NotStarted)?
-      .command(name, &serde_json::Value::Object(request).to_string())?;
-   match serde_json::from_str::<Reply>(&reply) {
-      Ok(Reply::Ok { ok }) => Ok(ok.to_string()),
-      Ok(Reply::Err { error }) => Err(failed(error)),
-      Err(_) => Err(failed("the reply has neither ok nor error".to_owned())),
-   }
+   #[error("not on this platform")]
+   NotOnThisPlatform,
+   #[error("{what} is not found in this Discord build")]
+   NotInBuild { what: &'static str },
+   #[error("Discord refused the {setting} setting")]
+   SettingRefused { setting: &'static str },
+   #[error("Discord's window has not drawn yet")]
+   NoWindow,
+   #[error("{path}: Discord did not send it")]
+   NotSent { path: &'static str },
 }
 
 /// Rust-side filter for `phoenix.discord.onRequest` and `onResponse` so
@@ -156,8 +133,35 @@ struct RequestHook {
 
 impl RequestHook {
    fn matches(&self, method: &str, path: &str) -> bool {
-      self.filter.matches(method, path) && self.permissions.allows(self.needs)
+      !private(path) && self.filter.matches(method, path) && self.permissions.allows(self.needs)
    }
+}
+
+/// Paths whose bodies carry passwords, MFA codes and tokens, which no
+/// request or response hook sees.
+#[must_use]
+pub fn private(path: &str) -> bool {
+   [
+      "/auth/",
+      "/mfa/",
+      "/oauth2/",
+      "/phone-verifications/",
+      "/users/@me/delete",
+      "/users/@me/disable",
+      "/users/@me/email/",
+      "/users/@me/mfa/",
+      "/users/@me/phone",
+   ]
+   .iter()
+   .any(|prefix| path.starts_with(prefix))
+}
+
+/// Whether `body` is an account edit carrying the password, or the reply
+/// with the token a password change returns. Avatar and banner edits share
+/// the path, and hooks still see those.
+fn private_edit(path: &str, body: &[u8]) -> bool {
+   path.split(['?', '#']).next() == Some("/users/@me")
+      && crate::traffic::secret(path, &String::from_utf8_lossy(body))
 }
 
 static REQUEST_HOOKS: LazyLock<Mutex<Vec<RequestHook>>> = LazyLock::new(Mutex::default);
@@ -170,6 +174,8 @@ pub enum RequestAction {
    Pass,
    Drop,
    Replace(Vec<u8>),
+   /// Answer the request with this status and body instead of sending it.
+   Respond { status: u16, body: Vec<u8> },
 }
 
 /// How long a request waits for `onRequest` promises before it is dropped.
@@ -376,31 +382,120 @@ struct Session {
    headers: Vec<(String, String)>,
 }
 
-static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+impl Session {
+   fn authorization(&self) -> Option<&str> {
+      authorization(&self.headers)
+   }
+}
+
+fn authorization(headers: &[(String, String)]) -> Option<&str> {
+   headers
+      .iter()
+      .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+      .map(|(_, value)| value.as_str())
+}
+
+/// Sessions kept, the least recently used dropped first. A credential only
+/// changes on sign-in, so this is many sign-ins per launch.
+const MAX_SESSIONS: usize = 16;
+
+/// Whose session a plugin's request goes out with.
+#[derive(Clone, Copy)]
+pub enum Account<'a> {
+   /// The one Discord's latest request carried, on a platform that signs one
+   /// account in at a time or can't tell which is in front.
+   Latest,
+   /// The one whose credential this says its account's client holds, and
+   /// never another account's. Desktop signs several accounts in at once, and
+   /// every client's requests pass the same transport, so a request carries
+   /// nothing but its credential to say which account sent it. The platform
+   /// compares it with the one the account's own client holds in memory,
+   /// never reading into either.
+   Holding(&'a dyn Fn(&str) -> bool),
+}
+
+/// Discord's sessions by credential, most recently used last.
+#[derive(Default)]
+struct Sessions {
+   list: Vec<Session>,
+}
+
+impl Sessions {
+   /// Keeps `base` and `headers` as the session of their credential, or
+   /// returns false for a request that carries none.
+   fn record(&mut self, base: &str, headers: Vec<(String, String)>) -> bool {
+      let Some(credential) = authorization(&headers) else {
+         return false;
+      };
+      if let Some(at) = self
+         .list
+         .iter()
+         .position(|session| session.authorization() == Some(credential))
+      {
+         self.list.remove(at);
+      } else if self.list.len() >= MAX_SESSIONS {
+         self.list.remove(0);
+      }
+      self.list.push(Session {
+         base: base.to_owned(),
+         headers,
+      });
+      true
+   }
+
+   fn latest(&self) -> Option<&Session> {
+      self.list.last()
+   }
+
+   /// The session `account` sends with.
+   fn of(&self, account: Account<'_>) -> Option<&Session> {
+      match account {
+         Account::Latest => self.latest(),
+         Account::Holding(holds) => {
+            self
+               .list
+               .iter()
+               .rev()
+               .find(|session| session.authorization().is_some_and(holds))
+         },
+      }
+   }
+}
+
+static SESSIONS: LazyLock<Mutex<Sessions>> = LazyLock::new(Mutex::default);
 
 /// A request whose response `onResponse` hooks wait for.
 pub struct InFlight {
    method:  String,
    path:    String,
    hooks:   Vec<u64>,
-   /// The platform's own change to the body, made before the hooks run.
-   rewrite: Option<fn(Vec<u8>) -> Vec<u8>>,
-   /// The status delivered in place of the one that arrived, for a request
-   /// the platform answers itself.
-   status:  Option<u16>,
-   /// Runs once the hooks are done with that answer.
-   after:   Option<Box<dyn FnOnce() + Send>>,
    at:      Instant,
    /// Its id in the debug shell's network log.
    logged:  Option<u64>,
+   /// Callers of [`await_response`] it answers.
+   awaited: Vec<mpsc::Sender<i32>>,
 }
 
-impl InFlight {
-   /// The status the platform delivers in place of the one that arrived.
-   #[must_use]
-   pub const fn status(&self) -> Option<u16> {
-      self.status
-   }
+/// Callers of [`await_response`] whose request has not gone out yet.
+static AWAITED: Mutex<Vec<Awaited>> = Mutex::new(Vec::new());
+
+struct Awaited {
+   method: &'static str,
+   path:   &'static str,
+   status: mpsc::Sender<i32>,
+}
+
+/// The status of the next of Discord's own `method path` requests, which
+/// tells a caller that Discord's code it ran did send it.
+pub fn await_response(method: &'static str, path: &'static str) -> mpsc::Receiver<i32> {
+   let (status, receiver) = mpsc::channel();
+   let mut awaited = AWAITED.lock().unwrap_or_else(PoisonError::into_inner);
+   awaited.push(Awaited {
+      method,
+      path,
+      status,
+   });
+   receiver
 }
 
 /// By the platform's id for the request.
@@ -418,28 +513,20 @@ fn record_session(url: &str, headers: &[(String, String)]) {
       .filter(|(name, _)| !PER_REQUEST.contains(&name.to_ascii_lowercase().as_str()))
       .cloned()
       .collect::<Vec<_>>();
-   if !headers
-      .iter()
-      .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-   {
-      return;
-   }
-   let mut session = SESSION.lock().unwrap_or_else(PoisonError::into_inner);
-   if session.is_none() {
+   let mut sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+   let first = sessions.latest().is_none();
+   if sessions.record(base, headers) && first {
       log::info!("discord: API session found at {base}");
    }
-   *session = Some(Session {
-      base: base.to_owned(),
-      headers,
-   });
 }
 
 /// Whether one of Discord's own API requests has carried a session yet.
 #[must_use]
 pub fn signed_in() -> bool {
-   SESSION
+   SESSIONS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
+      .latest()
       .is_some()
 }
 
@@ -464,7 +551,7 @@ pub fn observe_request(
       bytes: body.len(),
    });
    let matched = matching_request_hooks(method, path);
-   if matched.is_empty() {
+   if matched.is_empty() || private_edit(path, body) {
       return Observed::Now(RequestAction::Pass);
    }
    let (wasm, js) = matched
@@ -498,60 +585,32 @@ pub fn observe_request(
 pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
    let path = api_path(url)?;
    let hooks = matching_response_hooks(method, path);
-   (!hooks.is_empty()).then(|| {
+   let bare = path.split('?').next().unwrap_or(path);
+   let mut waiting = AWAITED.lock().unwrap_or_else(PoisonError::into_inner);
+   let (answered, left) = mem::take(&mut *waiting)
+      .into_iter()
+      .partition::<Vec<_>, _>(|awaited| awaited.method == method && awaited.path == bare);
+   *waiting = left;
+   drop(waiting);
+   let awaited = answered
+      .into_iter()
+      .map(|awaited| awaited.status)
+      .collect::<Vec<_>>();
+   (!hooks.is_empty() || !awaited.is_empty()).then(|| {
       InFlight {
          method: method.to_owned(),
          path: path.to_owned(),
          hooks,
-         rewrite: None,
-         status: None,
-         after: None,
          at: Instant::now(),
          logged: None,
+         awaited,
       }
    })
 }
 
-/// Like [`watch_response`], with `rewrite` changing the body before any hook
-/// sees it.
-#[must_use]
-pub fn watch_rewritten(
-   method: &str,
-   url: &str,
-   rewrite: fn(Vec<u8>) -> Vec<u8>,
-) -> Option<InFlight> {
-   let path = api_path(url)?;
-   Some(InFlight {
-      method:  method.to_owned(),
-      path:    path.to_owned(),
-      hooks:   matching_response_hooks(method, path),
-      rewrite: Some(rewrite),
-      status:  None,
-      after:   None,
-      at:      Instant::now(),
-      logged:  None,
-   })
-}
-
-/// The response to `method url` once the platform answers it itself with
-/// `status` and no body, which the hooks see in place of what arrived.
-/// `delivered` runs once they are done with it.
-#[must_use]
-pub fn watch_answered(
-   method: &str,
-   url: &str,
-   status: u16,
-   delivered: Box<dyn FnOnce() + Send>,
-) -> Option<InFlight> {
-   let mut in_flight = watch_rewritten(method, url, |_| Vec::new())?;
-   in_flight.status = Some(status);
-   in_flight.after = Some(delivered);
-   Some(in_flight)
-}
-
 /// Logs one of Discord's own requests in the debug shell's network log.
 ///
-/// While the shell is on, logs the headers and body it goes out with (the
+/// While the shell listens, logs the headers and body it goes out with (the
 /// credential headers masked) and ties it to `watched`, or a watch with no
 /// hooks, so its response is logged too.
 #[must_use]
@@ -573,21 +632,20 @@ pub fn watch_logged(
          method:  method.to_owned(),
          path:    path.to_owned(),
          hooks:   Vec::new(),
-         rewrite: None,
-         status:  None,
-         after:   None,
          at:      Instant::now(),
          logged:  None,
+         awaited: Vec::new(),
       }
    });
    in_flight.logged = Some(id);
    Some(in_flight)
 }
 
-/// Logs the response headers of a request [`watch_logged`] logged.
-pub fn log_response_headers(in_flight: &InFlight, headers: &[(String, String)]) {
+/// Logs the response headers of a request [`watch_logged`] logged, which
+/// `read` copies out of the response only then.
+pub fn log_response_headers(in_flight: &InFlight, read: impl FnOnce() -> Vec<(String, String)>) {
    if let Some(id) = in_flight.logged {
-      crate::traffic::response_headers(id, headers);
+      crate::traffic::response_headers(id, &read());
    }
 }
 
@@ -620,25 +678,14 @@ pub fn take_response(id: u64) -> Option<InFlight> {
 /// Runs `in_flight`'s `onResponse` hooks on `body` and returns the status and
 /// body to deliver, the originals when they take longer than 4 seconds. Blocks.
 #[must_use]
-pub fn run_response_hooks(mut in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
-   let after = in_flight.after.take();
-   let answer = hooked_response(in_flight, status, body);
-   if let Some(after) = after {
-      after();
-   }
-   answer
-}
-
-fn hooked_response(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
-   let status = in_flight.status.map_or(status, i32::from);
+pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
    if let Some(id) = in_flight.logged {
       crate::traffic::finish(id, status, &body, in_flight.at.elapsed());
    }
-   let body = match in_flight.rewrite {
-      Some(rewrite) => rewrite(body),
-      None => body,
-   };
-   if in_flight.hooks.is_empty() {
+   for awaited in &in_flight.awaited {
+      let _ = awaited.send(status);
+   }
+   if in_flight.hooks.is_empty() || private_edit(&in_flight.path, &body) {
       return (status, body);
    }
    let original = body.clone();
@@ -663,9 +710,13 @@ fn hooked_response(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec
       })
 }
 
-/// The URL and headers of a plugin's request to `path`: Discord's session
-/// headers, any of them replaced by `headers`.
+/// The URL and headers of a plugin's request to `path` as `account`.
+///
+/// They are its session headers, any of them replaced by `headers`. An
+/// account none of Discord's requests has signed in as yet has no session,
+/// and never borrows another account's.
 pub fn session_request(
+   account: Account<'_>,
    path: &str,
    headers: Vec<(String, String)>,
 ) -> Result<(String, Vec<(String, String)>), DiscordError> {
@@ -677,10 +728,11 @@ pub fn session_request(
    let Session {
       base,
       headers: mut merged,
-   } = SESSION
+   } = SESSIONS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .clone()
+      .of(account)
+      .cloned()
       .ok_or(DiscordError::NoSession)?;
    merged.retain(|(name, _)| {
       !headers
@@ -855,6 +907,93 @@ mod tests {
       ));
    }
 
+   const BASE: &str = "https://discord.com/api/v9";
+
+   fn headers(credential: &str) -> Vec<(String, String)> {
+      vec![
+         ("Authorization".to_owned(), credential.to_owned()),
+         ("x-super-properties".to_owned(), "props".to_owned()),
+      ]
+   }
+
+   fn sessions(credentials: &[&str]) -> Mutex<Sessions> {
+      let mut sessions = Sessions::default();
+      for credential in credentials {
+         assert!(sessions.record(BASE, headers(credential)));
+      }
+      Mutex::new(sessions)
+   }
+
+   fn credential(session: Option<&Session>) -> Option<&str> {
+      session.and_then(Session::authorization)
+   }
+
+   #[test]
+   fn each_account_gets_its_own_session_whoever_spoke_last() {
+      let sessions = sessions(&["a-1", "b-1"]);
+      let sessions = sessions.lock().unwrap();
+      let first = |credential: &str| credential == "a-1";
+      let second = |credential: &str| credential == "b-1";
+      assert_eq!(
+         credential(sessions.of(Account::Holding(&first))),
+         Some("a-1")
+      );
+      assert_eq!(
+         credential(sessions.of(Account::Holding(&second))),
+         Some("b-1")
+      );
+      assert_eq!(credential(sessions.of(Account::Latest)), Some("b-1"));
+   }
+
+   #[test]
+   fn an_account_without_a_session_never_borrows_another() {
+      let sessions = sessions(&["b-1"]);
+      let first = |credential: &str| credential == "a-1";
+      assert!(
+         sessions
+            .lock()
+            .unwrap()
+            .of(Account::Holding(&first))
+            .is_none()
+      );
+      assert!(Sessions::default().latest().is_none());
+      // Once it signs in, its own requests give it one.
+      sessions.lock().unwrap().record(BASE, headers("a-1"));
+      let sessions = sessions.lock().unwrap();
+      assert_eq!(
+         credential(sessions.of(Account::Holding(&first))),
+         Some("a-1")
+      );
+   }
+
+   #[test]
+   fn a_new_credential_for_the_same_account_takes_over() {
+      let sessions = sessions(&["a-1"]);
+      sessions.lock().unwrap().record(BASE, headers("a-2"));
+      let sessions = sessions.lock().unwrap();
+      // The client holds its newest credential once it has replaced one.
+      let first = |credential: &str| credential == "a-2";
+      assert_eq!(
+         credential(sessions.of(Account::Holding(&first))),
+         Some("a-2")
+      );
+   }
+
+   #[test]
+   fn requests_without_a_credential_keep_no_session() {
+      let mut sessions = Sessions::default();
+      assert!(!sessions.record(BASE, vec![(
+         "x-super-properties".to_owned(),
+         "p".to_owned()
+      )]));
+      assert!(sessions.latest().is_none());
+      for at in 0..=MAX_SESSIONS {
+         sessions.record(BASE, headers(&format!("a-{at}")));
+      }
+      assert_eq!(sessions.list.len(), MAX_SESSIONS);
+      assert_eq!(sessions.list[0].authorization(), Some("a-1"));
+   }
+
    #[test]
    fn parses_api_base_and_path() {
       assert_eq!(
@@ -879,5 +1018,64 @@ mod tests {
       assert!(filter.matches("get", "/users/@me/badges?with_hidden=true"));
       assert!(!filter.matches("POST", "/users/@me/badges"));
       assert!(!filter.matches("GET", "/users/@me/profile"));
+   }
+
+   #[test]
+   fn only_account_edits_with_credentials_are_private() {
+      for body in [
+         r#"{"password":"a","new_password":"b"}"#,
+         r#"{"username":"c","password":"a"}"#,
+         r#"{"id":"1","token":"d"}"#,
+      ] {
+         assert!(private_edit("/users/@me", body.as_bytes()), "{body}");
+      }
+      assert!(!private_edit("/users/@me", br#"{"avatar":null,"banner":null}"#));
+      assert!(!private_edit("/channels/1/webhooks", br#"{"token":"d"}"#));
+   }
+
+   #[test]
+   fn hooks_never_see_credential_paths() {
+      let permissions = Arc::new(Permissions::Declared(
+         [Permission::DiscordRead, Permission::DiscordWrite].into(),
+      ));
+      let id = u64::MAX - 7;
+      add_request_hook(
+         id,
+         "listener".to_owned(),
+         RequestFilter::default(),
+         Arc::clone(&permissions),
+      );
+      add_response_hook(
+         id,
+         "listener".to_owned(),
+         RequestFilter::default(),
+         permissions,
+         Permission::DiscordRead,
+      );
+      for path in [
+         "/auth/login",
+         "/auth/mfa/totp",
+         "/mfa/finish",
+         "/oauth2/authorize?client_id=1",
+         "/phone-verifications/verify",
+         "/users/@me/delete",
+         "/users/@me/disable",
+         "/users/@me/email/verify-code",
+         "/users/@me/mfa/totp/enable",
+         "/users/@me/phone",
+      ] {
+         assert!(
+            !matching_request_hooks("POST", path).contains(&id),
+            "{path}"
+         );
+         assert!(
+            !matching_response_hooks("POST", path).contains(&id),
+            "{path}"
+         );
+      }
+      assert!(matching_request_hooks("POST", "/channels/1/messages").contains(&id));
+      assert!(matching_response_hooks("GET", "/users/@me").contains(&id));
+      remove_request_hook(id);
+      remove_response_hook(id);
    }
 }

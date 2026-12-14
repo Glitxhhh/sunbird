@@ -5,7 +5,7 @@
 //! The interface passes gateway events, tweaks, API endpoints, mount slots and
 //! decoration places by name, so a new one never changes it and plugins built
 //! before it keep loading. [`Event`], [`Tweak`], [`Api`], [`Slot`] and
-//! [`Decoration`] type the names this SDK knows.
+//! [`Decoration`] type the names this SDK knows, and [`SendOp`] the opcodes.
 
 pub use sunbird_sdk_macros::{
    Choice,
@@ -60,12 +60,14 @@ names! {
       ReadySupplemental = "READY_SUPPLEMENTAL",
       UserUpdate = "USER_UPDATE",
       UserSettingsProtoUpdate = "USER_SETTINGS_PROTO_UPDATE",
+      PresenceUpdate = "PRESENCE_UPDATE",
       MessageCreate = "MESSAGE_CREATE",
       MessageUpdate = "MESSAGE_UPDATE",
       MessageDelete = "MESSAGE_DELETE",
       MessageDeleteBulk = "MESSAGE_DELETE_BULK",
       GuildCreate = "GUILD_CREATE",
       GuildDelete = "GUILD_DELETE",
+      GuildMemberUpdate = "GUILD_MEMBER_UPDATE",
       GuildEmojisUpdate = "GUILD_EMOJIS_UPDATE",
       GuildStickersUpdate = "GUILD_STICKERS_UPDATE",
       ChannelCreate = "CHANNEL_CREATE",
@@ -80,6 +82,45 @@ names! {
       PassiveUpdateV2 = "PASSIVE_UPDATE_V2",
       CallCreate = "CALL_CREATE",
       CallDelete = "CALL_DELETE",
+   }
+}
+
+/// Opcodes of frames the client sends, for `gateway_send::intercept`. Any other
+/// opcode works too, except Identify (2) and Resume (6), which carry the
+/// session's credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SendOp {
+   Heartbeat,
+   PresenceUpdate,
+   VoiceStateUpdate,
+   RequestGuildMembers,
+}
+
+impl SendOp {
+   /// The opcode the host takes.
+   #[must_use]
+   pub const fn op(self) -> u32 {
+      match self {
+         Self::Heartbeat => 1,
+         Self::PresenceUpdate => 3,
+         Self::VoiceStateUpdate => 4,
+         Self::RequestGuildMembers => 8,
+      }
+   }
+}
+
+impl TryFrom<u32> for SendOp {
+   type Error = u32;
+
+   fn try_from(op: u32) -> Result<Self, u32> {
+      match op {
+         1 => Ok(Self::Heartbeat),
+         3 => Ok(Self::PresenceUpdate),
+         4 => Ok(Self::VoiceStateUpdate),
+         8 => Ok(Self::RequestGuildMembers),
+         other => Err(other),
+      }
    }
 }
 
@@ -111,6 +152,8 @@ names! {
       /// opens the profile popout, which fetches it. Mobile fetches it and
       /// hands it to response hooks, so the mention can redraw.
       OpenUnloadedUsers = "open-unloaded-users",
+      /// Every reaction you add is a super reaction. Desktop only.
+      SuperReactions = "super-reactions",
       NoHaptics = "no-haptics",
       SpotifyKeepPlayingInVoice = "spotify-keep-playing-in-voice",
       SpotifyKeepActivityWhenIdle = "spotify-keep-activity-when-idle",
@@ -119,9 +162,18 @@ names! {
       /// Wheel scrolling in the message and DM lists goes as far per line as in Settings,
       /// following Discord's zoom. Linux only.
       WheelLineHeight = "wheel-line-height",
+      /// The compositor draws the window's titlebar and frame, and Discord drops its own window
+      /// buttons. Applies to windows opened after it is taken, so from the next start. Linux only.
+      NativeTitlebar = "native-titlebar",
       /// New and deleted messages appear and disappear without fading.
       /// x86-64 only.
       NoAnimationMessageFade = "no-animation-message-fade",
+      /// In a message box Enter starts a new line and Ctrl+Enter (Command+Enter on macOS)
+      /// sends. x86-64 and macOS.
+      CtrlEnterSend = "ctrl-enter-send",
+      /// A GIF chosen in the picker goes into the message box as its link instead of being
+      /// sent. Desktop.
+      GifPaste = "gif-paste",
    }
 }
 
@@ -138,6 +190,12 @@ pub fn quick_reactions(count: u8) -> String {
 #[must_use]
 pub fn sound_volume(percent: u8) -> String {
    format!("sound-volume-{percent}")
+}
+
+/// Preferences for the next stream. The host validates the codec names.
+#[must_use]
+pub fn stream_codecs(video: &str, fallback: &str, audio: &str, force: bool) -> String {
+   format!("stream-codecs:{video}:{fallback}:{audio}:{force}")
 }
 
 names! {
@@ -162,6 +220,8 @@ names! {
       Badges = "badges",
       /// `/users/@me/relationships`
       Relationships = "relationships",
+      /// `/channels/{channel}/messages/{message}/reactions/{emoji}/@me`
+      Reaction = "reaction",
    }
 }
 
@@ -183,8 +243,17 @@ names! {
    Decoration {
       /// A line under a message's content. The id is the message's.
       MessageContent = "message-content",
+      /// A line under a message's content, its text taken as Discord markup (mentions,
+      /// emojis, timestamps and markdown) in the message's server and channel. Desktop draws it
+      /// like a message, and phones as plain text with names. Hosts from before it refuse it as
+      /// `not-found-in-this-build`.
+      MessageContentMarkup = "message-content-markup",
       /// After a message's timestamp, on phones. Desktop draws it under the content.
       MessageHeader = "message-header",
+      /// A message's body text, on Desktop. The id is the message's. Pieces are not drawn: the
+      /// tint mixes into the text's own color with its alpha as the share, and the author's name
+      /// keeps its color.
+      MessageText = "message-text",
       /// After a name in the member and DM lists. The id is the user's.
       MemberName = "member-name",
       /// After the author's name in message headers. The id is the user's.
@@ -196,4 +265,92 @@ names! {
       /// A row at the bottom of a server's tooltip, on Desktop. The id is the server's.
       ServerTooltip = "server-tooltip",
    }
+}
+
+/// The query that reads the account's settings out of the cache, for
+/// [`UserSettings`].
+pub const USER_SETTINGS: &str = "SELECT v FROM user_settings_proto WHERE k = 'settings.preloaded'";
+
+/// The account's `PreloadedUserSettings` protobuf, as the cache keeps it.
+/// A field the protobuf leaves out reads as `None`.
+pub struct UserSettings<'a>(&'a [u8]);
+
+impl<'a> UserSettings<'a> {
+   #[must_use]
+   pub const fn new(proto: &'a [u8]) -> Self {
+      Self(proto)
+   }
+
+   /// `localization.locale`, like `en-US`.
+   #[must_use]
+   pub fn locale(&self) -> Option<&'a str> {
+      let value = message(self.0, 12).and_then(|localization| message(localization, 1))?;
+      str::from_utf8(message(value, 1)?).ok()
+   }
+
+   /// `status.show_current_game`, which Discord takes as on when unset.
+   #[must_use]
+   pub fn shows_current_game(&self) -> Option<bool> {
+      let value = message(self.0, 11).and_then(|status| message(status, 3))?;
+      Some(
+         fields(value)
+            .any(|(number, field)| number == 1 && matches!(field, Field::Varint(on) if on != 0)),
+      )
+   }
+}
+
+enum Field<'a> {
+   Varint(u64),
+   Bytes(&'a [u8]),
+   Fixed,
+}
+
+/// The last length-delimited field `number` of `proto`, the one a reader
+/// keeps.
+fn message(proto: &[u8], number: u64) -> Option<&[u8]> {
+   fields(proto)
+      .filter_map(|(at, field)| {
+         match field {
+            Field::Bytes(bytes) if at == number => Some(bytes),
+            _ => None,
+         }
+      })
+      .last()
+}
+
+/// Each field of `proto` in order, stopping at the first that does not
+/// decode.
+fn fields(mut proto: &[u8]) -> impl Iterator<Item = (u64, Field<'_>)> {
+   std::iter::from_fn(move || {
+      let key = varint(&mut proto)?;
+      let field = match key & 7 {
+         0 => Field::Varint(varint(&mut proto)?),
+         1 | 5 => {
+            let width = if key & 7 == 1 { 8 } else { 4 };
+            proto = proto.get(width..)?;
+            Field::Fixed
+         },
+         2 => {
+            let len = usize::try_from(varint(&mut proto)?).ok()?;
+            let (bytes, rest) = proto.split_at_checked(len)?;
+            proto = rest;
+            Field::Bytes(bytes)
+         },
+         _ => return None,
+      };
+      Some((key >> 3, field))
+   })
+}
+
+fn varint(proto: &mut &[u8]) -> Option<u64> {
+   let mut value = 0u64;
+   for shift in (0..64).step_by(7) {
+      let (&byte, rest) = proto.split_first()?;
+      *proto = rest;
+      value |= u64::from(byte & 0x7F) << shift;
+      if byte < 0x80 {
+         return Some(value);
+      }
+   }
+   None
 }

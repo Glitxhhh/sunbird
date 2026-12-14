@@ -3,7 +3,7 @@
 # desktop platform: the pin and its `previous`, the two builds a release is
 # tested with.
 #
-#   sh scripts/check-discord.sh <platform> <sigscan> [<cache>]
+#   sh scripts/check-discord.sh <platform> <sigscan> [<cache> [<events>]]
 #
 # <platform> is a `distros` key, like windows-x86_64 or macos-aarch64. Each
 # package comes from Discord's updater by its pinned URL into
@@ -12,11 +12,14 @@
 # A package is a brotli-compressed tar whose files/ is the app, as
 # crates/runtime-desktop/src/discord_update.rs unpacks it. Needs jq, curl,
 # brotli, tar and python3. Exits 1 when a locator misses on either build.
+# With <events>, each build that passes leaves its gateway event names in
+# <events>/<version>.events, which plugin-harness starts the plugins with.
 set -eu
 
-platform=${1:?usage: $0 <platform> <sigscan> [<cache>]}
-sigscan=${2:?usage: $0 <platform> <sigscan> [<cache>]}
+platform=${1:?usage: $0 <platform> <sigscan> [<cache> [<events>]]}
+sigscan=${2:?usage: $0 <platform> <sigscan> [<cache> [<events>]]}
 cache=${3:-distro}
+events=${4:-}
 here=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$cache"
 work=$(mktemp -d)
@@ -56,7 +59,7 @@ for which in pin previous; do
    # shellcheck disable=SC2016 # $p is jq's, from --arg
    filter='.distros[$p] // empty'
    [ "$which" = previous ] && filter="$filter | .previous // empty"
-   entry=$(jq -c --arg p "$platform" "$filter" "$here/web/discord.json")
+   entry=$(jq -c --arg p "$platform" "$filter" "${DISCORD_PINS:-$here/web/discord.json}")
    if [ -z "$entry" ]; then
       echo "web/discord.json has no $which for $platform"
       continue
@@ -116,7 +119,8 @@ for which in pin previous; do
       continue
    fi
    echo "checking ${exe#"$work/app/files/"}"
-   if ! "$sigscan" "$exe" check; then
+   [ -z "$events" ] || mkdir -p "$events"
+   if ! "$sigscan" "$exe" check ${events:+"$events/$version"}; then
       echo "::endgroup::"
       echo "::error::$platform $which $version: a locator missed"
       missed=1

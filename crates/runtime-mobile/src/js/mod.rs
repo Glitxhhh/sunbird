@@ -1,10 +1,11 @@
 //! The mobile share of the `phoenix` object: `phoenix.ui`, `phoenix.commands`,
-//! `phoenix.bridge` and the message box hooks.
+//! `phoenix.bridge`, `phoenix.themes` and the message box hooks.
 
 pub mod bridge;
 pub mod messages;
 pub mod mount;
 pub mod page;
+pub mod themes;
 pub mod ui;
 pub mod view;
 pub mod wire;
@@ -36,9 +37,9 @@ use crate::{
 pub struct Registered<'js> {
    pub plugin:     String,
    pub execute:    Function<'js>,
-   /// The declared `options`, or `None` for a command taking the text after
-   /// its name.
-   pub parameters: Option<Vec<phoenix_runtime::arguments::Parameter>>,
+   /// The declared `options` or `subcommands`. Mobile lists no suggestions,
+   /// so their `autocomplete` functions go unused.
+   pub declared: phoenix_runtime::js::commands::Declared<'js>,
 }
 
 /// What plugins registered with the mobile UI, kept in the runtime's userdata

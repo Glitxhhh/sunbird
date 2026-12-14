@@ -5,11 +5,14 @@ use std::cell::{
 
 use exports::sunbird::plugin::ui_handler;
 use sunbird::plugin::{
-   discord_write::command,
-   json::Value,
+   discord_write::mark_read,
    log::{
       Level,
       write,
+   },
+   stores::{
+      self,
+      sql,
    },
    ui::{
       Button,
@@ -41,16 +44,6 @@ struct Options {
    blacklisted_guild_ids: String,
 }
 
-#[derive(sunbird_sdk::ToJson)]
-struct Args {
-   guild_ids: Vec<String>,
-}
-
-#[derive(sunbird_sdk::ToJson)]
-struct GuildArg {
-   guild_id: String,
-}
-
 thread_local! {
    static BUTTON: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    static BUSY: Cell<bool> = const { Cell::new(false) };
@@ -71,60 +64,69 @@ fn plural(count: usize, word: &str) -> String {
    format!("{count} {word}{ending}")
 }
 
-async fn is_muted(guild_id: &str) -> Result<bool, String> {
-   let args = GuildArg {
-      guild_id: guild_id.to_owned(),
+/// The server, or `None` for a DM, of each channel with messages past its
+/// read state or a mention in it. A channel's cached row can lag its read
+/// state's `last_message_id`, and a channel never opened has no read state, so
+/// it counts from when the account joined its server (a snowflake from
+/// `joined_at_ms`).
+const UNREAD: &str = "SELECT json_extract(CAST(c.v AS TEXT), '$.guild_id') FROM channels c LEFT \
+                      JOIN read_states r ON r.k = substr(c.k, -20) LEFT JOIN guilds g ON g.k = \
+                      substr(c.k, 1, 20) WHERE max(coalesce(CAST(json_extract(CAST(c.v AS TEXT), \
+                      '$.last_message_id') AS INTEGER), CAST(json_extract(CAST(r.v AS TEXT), \
+                      '$.last_message_id') AS INTEGER)), coalesce(CAST(json_extract(CAST(r.v AS \
+                      TEXT), '$.last_message_id') AS INTEGER), CAST(json_extract(CAST(c.v AS \
+                      TEXT), '$.last_message_id') AS INTEGER))) > \
+                      coalesce(CAST(json_extract(CAST(r.v AS TEXT), '$.ack_message_id') AS \
+                      INTEGER), (coalesce(json_extract(CAST(g.v AS TEXT), '$.joined_at_ms'), 0) - \
+                      1420070400000) * 4194304) OR json_extract(CAST(r.v AS TEXT), \
+                      '$.mention_count') > 0";
+
+/// Servers muted until a time still to come, or for good.
+const MUTED: &str = "SELECT k FROM user_guild_settings WHERE json_extract(CAST(v AS TEXT), \
+                     '$.muted') = 1 AND coalesce(json_extract(CAST(v AS TEXT), \
+                     '$.mute_config.end_time'), '9') > strftime('%Y-%m-%dT%H:%M:%S', 'now')";
+
+fn id(cell: &stores::Cell) -> Option<u64> {
+   match cell {
+      stores::Cell::Text(text) => text.parse().ok(),
+      stores::Cell::Integer(id) => u64::try_from(*id).ok(),
+      _ => None,
    }
-   .to_json();
-   let raw = command("guild_mute_settings".to_owned(), args).await?;
-   let state = Value::parse(&raw)
-      .ok_or("mute settings are not JSON")?
-      .get("state");
-   let flag = |name: &str| {
-      state
-         .as_ref()
-         .and_then(|state| state.get(name))
-         .and_then(|value| value.boolean())
-   };
-   Ok(flag("muted") == Some(true) && flag("expired") != Some(true))
+}
+
+async fn ids(query: &str) -> Result<Vec<Option<u64>>, String> {
+   let rows = sql(query.to_owned(), Vec::new()).await?;
+   Ok(rows
+      .rows
+      .iter()
+      .map(|row| row.first().and_then(id))
+      .collect())
 }
 
 async fn read_all() -> Result<(), String> {
-   let raw = command("list_unread_channels".to_owned(), "{}".to_owned()).await?;
-   let value = Value::parse(&raw).ok_or("unread channels are not JSON")?;
-   let mut servers = Vec::<String>::new();
-   let mut dms = 0;
-   for entry in value.items() {
-      match entry.get("guild_id").and_then(|id| id.text()) {
-         Some(guild_id) if !guild_id.is_empty() => {
-            if !servers.contains(&guild_id) {
-               servers.push(guild_id);
-            }
-         },
-         _ => dms += 1,
-      }
-   }
+   let unread = ids(UNREAD).await?;
+   let dms = unread.iter().filter(|server| server.is_none()).count();
+   let mut servers = unread.into_iter().flatten().collect::<Vec<u64>>();
+   servers.sort_unstable();
+   servers.dedup();
 
    let options = Options::load();
    let blacklist = options
       .blacklisted_guild_ids
       .split(',')
-      .map(str::trim)
-      .filter(|id| !id.is_empty())
+      .filter_map(|id| id.trim().parse::<u64>().ok())
       .collect::<Vec<_>>();
-   let candidates = servers
+   let muted_servers = if options.include_muted {
+      Vec::new()
+   } else {
+      ids(MUTED).await?.into_iter().flatten().collect()
+   };
+   let blacklisted = servers.iter().filter(|id| blacklist.contains(id)).count();
+   let eligible = servers
       .iter()
-      .filter(|id| !blacklist.contains(&id.as_str()))
-      .cloned()
+      .copied()
+      .filter(|id| !blacklist.contains(id) && !muted_servers.contains(id))
       .collect::<Vec<_>>();
-   let blacklisted = servers.len() - candidates.len();
-
-   let mut eligible = Vec::with_capacity(candidates.len());
-   for guild_id in candidates {
-      if options.include_muted || !is_muted(&guild_id).await? {
-         eligible.push(guild_id);
-      }
-   }
    let muted = servers.len() - blacklisted - eligible.len();
 
    let skipped = [(blacklisted, "blacklisted"), (muted, "muted")]
@@ -149,14 +151,7 @@ async fn read_all() -> Result<(), String> {
    }
 
    let count = eligible.len();
-   command(
-      "ack_guilds".to_owned(),
-      Args {
-         guild_ids: eligible,
-      }
-      .to_json(),
-   )
-   .await?;
+   mark_read(eligible).await?;
    let suffix = if skipped.is_empty() {
       String::new()
    } else {
@@ -173,10 +168,10 @@ struct ReadAll;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [discord_write],
+   grants: [discord_write, gateway],
    settings: Options,
    description: "Adds a button under Home in the server list that marks every server as read (Desktop)",
-   version: "1.1.0",
+   version: "1.2.1",
    author: "acasamit, toxin.zero",
 )]
 impl Plugin for ReadAll {

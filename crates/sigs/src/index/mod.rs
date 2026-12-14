@@ -13,7 +13,7 @@
 
 pub mod flow;
 pub mod op;
-mod thumb;
+pub(crate) mod thumb;
 
 use std::{
    borrow::Cow,
@@ -145,6 +145,14 @@ impl<'img> Index<'img> {
          return None;
       }
       steps.truncate(end + 1);
+      // The outliner never moves the frame pointer, so a leaf setting `x29` is
+      // a function of its own.
+      if steps
+         .iter()
+         .any(|step| step.op == Op::Move { dst: 29, src: 31 })
+      {
+         return None;
+      }
       if callee.size() > most * 4 && !borrows_frame(&steps) {
          return None;
       }
@@ -161,6 +169,64 @@ impl<'img> Index<'img> {
          return Some(stub);
       }
       Some(steps)
+   }
+
+   /// The body of the x86-64 Mach-O leaf at `target`, without its frame
+   /// pointer prologue and epilogue, through its `ret`. The leaf touches only
+   /// registers and memory through them: no stack, calls or branches. macOS
+   /// x86-64 builds since 2.0.101557 keep small constructors and setters like
+   /// these as functions of their own.
+   #[cfg(desktop_locators)]
+   pub(crate) fn x86_leaf(&self, target: usize) -> Option<Vec<Step>> {
+      use iced_x86::{
+         Decoder,
+         DecoderOptions,
+         Mnemonic,
+         OpKind,
+         Register,
+      };
+      const LONGEST: usize = 32;
+      if !matches!(self.isa, Isa::X86_64 { .. }) || self.image.function_starts.is_none() {
+         return None;
+      }
+      let callee = self.function(target)?;
+      let steps = op::decode(self.image, self.isa, target, callee.end);
+      let end = steps.iter().position(|step| step.op == Op::Ret)?;
+      let [push, frame, body @ .., pop, ret] = &steps[..=end] else {
+         return None;
+      };
+      let frame_reg = |reg: Register| matches!(reg.full_register(), Register::RBP | Register::RSP);
+      let touches_frame = |step: &Step| {
+         let Some(code) = self.image.read(step.at, usize::from(step.len)) else {
+            return true;
+         };
+         let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
+         (0..insn.op_count()).any(|operand| {
+            match insn.op_kind(operand) {
+               OpKind::Register => frame_reg(insn.op_register(operand)),
+               OpKind::Memory => {
+                  frame_reg(insn.memory_base()) || frame_reg(insn.memory_index())
+               },
+               _ => false,
+            }
+         })
+      };
+      let plain = body.len() <= LONGEST
+         && matches!(push.native, Native::X86(Mnemonic::Push))
+         && frame.op == (Op::Move { dst: 5, src: 4 })
+         && matches!(pop.native, Native::X86(Mnemonic::Pop))
+         && body.iter().all(|step| {
+            !matches!(step.op, Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Ret)
+               && !matches!(step.native, Native::X86(Mnemonic::Call | Mnemonic::Jmp))
+               && !touches_frame(step)
+         });
+      plain.then(|| body.iter().chain([ret]).copied().collect())
+   }
+
+   #[cfg(not(desktop_locators))]
+   #[allow(clippy::unused_self, reason = "x86-64 leaves exist only in desktop builds")]
+   pub(crate) const fn x86_leaf(&self, _target: usize) -> Option<Vec<Step>> {
+      None
    }
 
    fn outlined_elf(&self, target: usize, veneer: bool) -> Option<Vec<Step>> {
@@ -235,10 +301,16 @@ impl<'img> Index<'img> {
    /// the next listed start.
    fn add_leaves(&mut self) {
       let tables = self.build_tables(&self.functions);
+      let unlisted = self.unlisted_calls();
+      let calls = if unlisted.is_empty() {
+         Cow::Borrowed(&tables.calls.0[..])
+      } else {
+         Cow::Owned(sorted::join(vec![tables.calls.0.to_vec(), unlisted]))
+      };
       // The calls are sorted by target, so one walk along the sorted functions
       // finds each target's function.
-      let (mut leaves, mut listed, mut previous) = (Vec::new(), 0, None);
-      for r in tables.calls.0.iter() {
+      let (mut leaves, mut splits, mut listed, mut previous) = (Vec::new(), Vec::new(), 0, None);
+      for r in calls.iter() {
          let target = self.base + (r >> 32) as usize;
          if previous.replace(target) == Some(target) {
             continue;
@@ -252,11 +324,16 @@ impl<'img> Index<'img> {
          }
          let inside = listed
             .checked_sub(1)
-            .is_some_and(|last| target < self.functions[last].1);
-         if !inside && self.image.is_code(target) {
-            leaves.push(target);
+            .filter(|&last| target < self.functions[last].1);
+         match inside {
+            None if self.image.is_code(target) => leaves.push(target),
+            Some(last) if self.functions[last].0 != target && self.thumb_prologue(target) => {
+               splits.push(target);
+            },
+            _ => {},
          }
       }
+      self.split_at(&splits);
       let mut added = Vec::with_capacity(leaves.len());
       for (at, &start) in leaves.iter().enumerate() {
          let next_listed = self.functions[self
@@ -294,6 +371,94 @@ impl<'img> Index<'img> {
       self.functions.extend(added);
       self.functions.sort_unstable();
       drop(self.tables.set(tables));
+   }
+
+   /// The direct calls, packed like [`Tables::calls`], made from arm64 code
+   /// between the functions `.eh_frame_hdr` lists. Android builds since 359206
+   /// keep FDEs only for the C++ that unwinds, so most of the Rust code sits
+   /// there, and the functions it calls start leaves of their own.
+   fn unlisted_calls(&self) -> Vec<u64> {
+      // Gaps split into pieces so the decode spreads over threads; arm64 code
+      // is fixed width, so a piece always starts on an instruction.
+      const PIECE: usize = 1 << 16;
+      if self.isa != Isa::Aarch64
+         || self.image.eh_frame_hdr.is_none()
+         || self.image.function_starts.is_some()
+         || self.image.pdata.is_some()
+      {
+         return Vec::new();
+      }
+      let pieces = self
+         .functions
+         .windows(2)
+         .flat_map(|pair| {
+            let (from, to) = (pair[0].1.next_multiple_of(4), pair[1].0);
+            (from..to)
+               .step_by(PIECE)
+               .map(move |at| (at, (at + PIECE).min(to)))
+         })
+         .collect::<Vec<_>>();
+      let base = self.base;
+      let found = across(&pieces, |part| {
+         let (mut calls, mut steps) = (Vec::new(), Vec::new());
+         for &(start, end) in part {
+            op::decode_into(
+               self.image,
+               self.isa,
+               start,
+               end,
+               usize::MAX,
+               false,
+               &mut steps,
+            );
+            calls.extend(steps.iter().filter_map(|step| {
+               let Op::Call(target) = step.op else {
+                  return None;
+               };
+               let site = u32::try_from(step.at.checked_sub(base)?).ok()?;
+               let target = u32::try_from(target.checked_sub(base)?).ok()?;
+               Some(u64::from(target) << 32 | u64::from(site))
+            }));
+         }
+         calls.sort_unstable();
+         calls
+      });
+      sorted::join(found)
+   }
+
+   /// Whether `addr` opens with a Thumb `push` that saves `lr`. ld merges
+   /// adjacent `.ARM.exidx` entries with the same unwind data, so one listed
+   /// span can hold several functions, and a call into it lands on one of
+   /// these.
+   fn thumb_prologue(&self, addr: usize) -> bool {
+      if self.isa != Isa::Thumb2 {
+         return false;
+      }
+      let Some(&[lo, hi, lo2, hi2]) = self.image.read(addr, 4) else {
+         return false;
+      };
+      let (first, second) = (u16::from_le_bytes([lo, hi]), u16::from_le_bytes([lo2, hi2]));
+      first & 0xFF00 == 0xB500 || (first == 0xE92D && second & 0x4000 != 0)
+   }
+
+   /// Ends each listed function at the starts in `splits` inside it.
+   fn split_at(&mut self, splits: &[usize]) {
+      if splits.is_empty() {
+         return;
+      }
+      let mut split = Vec::with_capacity(self.functions.len() + splits.len());
+      let mut next = splits.iter().copied().peekable();
+      for &(start, end) in &self.functions {
+         let mut from = start;
+         while let Some(at) = next.next_if(|&at| at < end) {
+            if at > from {
+               split.push((from, at));
+               from = at;
+            }
+         }
+         split.push((from, end));
+      }
+      self.functions = split;
    }
 
    /// The function holding `addr`.
@@ -334,7 +499,8 @@ impl<'img> Index<'img> {
          .ok_or_else(|| format!("{start:#x} starts no function"))
    }
 
-   fn funcs(&self, sites: impl IntoIterator<Item = usize>) -> Funcs<'_> {
+   /// The functions holding `sites`, each once.
+   pub fn funcs(&self, sites: impl IntoIterator<Item = usize>) -> Funcs<'_> {
       let mut list = sites
          .into_iter()
          .filter_map(|site| self.function(site))
@@ -548,6 +714,10 @@ impl<'img> Index<'img> {
    /// The sites that load an address in `targets`, with the address.
    pub fn loads_of(&self, targets: Range<usize>) -> Vec<(usize, usize)> {
       self.range(&self.tables().addrs, targets).collect()
+   }
+
+   pub fn all_loads(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+      self.range(&self.tables().addrs, 0..usize::MAX)
    }
 
    /// Every call and every tail jump out of a function, `(site, target)`,
@@ -887,15 +1057,17 @@ impl<'ix> Func<'ix> {
       self
          .steps()
          .iter()
-         .filter_map(|step| {
-            let callee = match step.op {
-               Op::Call(target) => self.through_outlined(target),
-               Op::Jump(target) if !(self.start..self.end).contains(&target) => Some(target),
-               _ => None,
-            }?;
-            Some((step.at, callee))
-         })
+         .filter_map(|step| self.callee(step).map(|target| (step.at, target)))
          .collect()
+   }
+
+   #[must_use]
+   pub fn callee(&self, step: &Step) -> Option<usize> {
+      match step.op {
+         Op::Call(target) => self.through_outlined(target),
+         Op::Jump(target) if !(self.start..self.end).contains(&target) => Some(target),
+         _ => None,
+      }
    }
 
    pub(crate) fn through_outlined(&self, target: usize) -> Option<usize> {
@@ -914,6 +1086,17 @@ impl<'ix> Func<'ix> {
    /// macOS setters open with a 7-instruction stub saving their arguments.
    #[must_use]
    pub fn flat_steps(&self) -> Vec<Step> {
+      self.flatten(false)
+   }
+
+   /// [`Func::flat_steps`] with each call to an [`Index::x86_leaf`] replaced
+   /// by the leaf's body, for locators reading stores the leaf makes.
+   #[must_use]
+   pub fn leaf_steps(&self) -> Vec<Step> {
+      self.flatten(true)
+   }
+
+   fn flatten(&self, leaves: bool) -> Vec<Step> {
       const MOST: usize = 12;
       let mut flat = Vec::new();
       for step in self.steps() {
@@ -925,7 +1108,11 @@ impl<'ix> Func<'ix> {
                continue;
             },
          };
-         let Some(mut stub) = self.ix.outlined(target, MOST) else {
+         let Some(mut stub) = self
+            .ix
+            .outlined(target, MOST)
+            .or_else(|| (leaves && called).then(|| self.ix.x86_leaf(target)).flatten())
+         else {
             flat.push(step);
             continue;
          };
@@ -1101,6 +1288,60 @@ fn borrows_frame(steps: &[Step]) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) mod test_image {
+   use std::borrow::Cow;
+
+   use phoenix_hook::image::{
+      Format,
+      FunctionStarts,
+      Image,
+      Segment,
+   };
+
+   use super::{
+      Index,
+      Isa,
+   };
+
+   pub const BASE: usize = 0x1000;
+
+   /// An image of one code segment holding `bytes` at [`BASE`].
+   pub fn image(format: Format, bytes: Vec<u8>) -> Image<'static> {
+      Image {
+         path: "test".to_owned(),
+         format,
+         build_id: None,
+         segments: vec![Segment {
+            addr:       BASE,
+            bytes:      Cow::Owned(bytes),
+            executable: true,
+            writable:   false,
+         }],
+         eh_frame_hdr: None,
+         arm_exidx: None,
+         pdata: None,
+         guard_dispatch: None,
+         pointer_width: 8,
+         function_starts: None,
+         data_hits: phoenix_hook::image::DataHits::default(),
+      }
+   }
+
+   /// `read` over one arm64 function of `words` with the index it is in.
+   pub fn arm64<T>(words: &[u32], read: impl Fn(&Index<'_>) -> T) -> T {
+      let mut code = words
+         .iter()
+         .flat_map(|word| word.to_le_bytes())
+         .collect::<Vec<_>>();
+      // The list of function starts: one, a byte past `BASE - 1`.
+      code.push(1);
+      let mut image = image(Format::MachO, code);
+      image.function_starts = Some(FunctionStarts::new(BASE + 4 * words.len(), 1, BASE - 1));
+      read(&Index::new(&image, Isa::Aarch64))
+   }
+}
+
+#[cfg(test)]
 mod share_tests {
    use std::borrow::Cow;
 
@@ -1114,38 +1355,21 @@ mod share_tests {
 
    /// A code segment and a data segment holding one `&str` to "hello".
    fn image() -> Image<'static> {
-      const BASE: usize = 0x1000;
-      const TEXT: usize = BASE + 0x100;
+      const TEXT: usize = test_image::BASE + 0x100;
       let mut data = Vec::new();
       data.extend_from_slice(&TEXT.to_le_bytes());
       data.extend_from_slice(&5usize.to_le_bytes());
       let mut text = vec![0xC3u8; 0x100];
       text.extend_from_slice(b"hello");
-      Image {
-         path:            "test".to_owned(),
-         format:          Format::Elf,
-         build_id:        None,
-         segments:        vec![
-            Segment {
-               addr:       BASE,
-               bytes:      Cow::Owned(text),
-               executable: true,
-               writable:   false,
-            },
-            Segment {
-               addr:       0x4000,
-               bytes:      Cow::Owned(data),
-               executable: false,
-               writable:   false,
-            },
-         ],
-         eh_frame_hdr:    None,
-         arm_exidx:       None,
-         pdata:           None,
-         pointer_width:   size_of::<usize>(),
-         function_starts: None,
-         data_hits:       phoenix_hook::image::DataHits::default(),
-      }
+      let mut image = test_image::image(Format::Elf, text);
+      image.pointer_width = size_of::<usize>();
+      image.segments.push(Segment {
+         addr:       0x4000,
+         bytes:      Cow::Owned(data),
+         executable: false,
+         writable:   false,
+      });
+      image
    }
 
    #[test]

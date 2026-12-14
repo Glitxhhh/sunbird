@@ -53,6 +53,7 @@ use crate::{
    IconSpec,
    MenuEntry,
    MountSlot,
+   PageControl,
    PanelButtonSpec,
    PanelSpec,
    ProgressSpec,
@@ -64,7 +65,12 @@ use crate::{
       Authorization,
       RequestAction,
    },
-   gateway::Owner,
+   gateway::{
+      Owner,
+      SendAction,
+      SendHandler,
+      WasmSend,
+   },
    permissions::{
       Links,
       Permission,
@@ -80,6 +86,7 @@ use crate::{
       actions,
       bindings::{
          exports::sunbird::plugin::{
+            gateway_send_handler::Verdict as FrameVerdict,
             messages_handler::Verdict as SendVerdict,
             rewrite_handler::Verdict,
             ui_handler::Event as UiEvent,
@@ -88,6 +95,7 @@ use crate::{
             discord,
             discord_write,
             gateway,
+            gateway_send,
             host,
             http,
             log as guest_log,
@@ -116,6 +124,7 @@ use crate::{
       },
       pages::{
          self,
+         Made,
          NodeData,
       },
       picks::PickHook,
@@ -180,7 +189,7 @@ impl host::Host for Guest {
    }
 
    fn current_user(&mut self) -> Option<u64> {
-      crate::store::current_user(&crate::state()?.files_dir())
+      crate::account::current_user()
    }
 
    fn now(&mut self) -> u64 {
@@ -189,6 +198,10 @@ impl host::Host for Guest {
          .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
          })
+   }
+
+   fn local_offset(&mut self, at: u64) -> Option<i32> {
+      crate::markup::utc_offset(at)
    }
 
    fn defer(&mut self, tag: u32, id: u64) {
@@ -463,10 +476,77 @@ pub fn setting_of(spec: &settings::Spec, chosen: Option<&Chosen>) -> Setting {
    }
 }
 
+/// The keys shortcut `spec` listens for: the user's, or its default when
+/// they picked none or what they saved no longer reads.
+#[must_use]
+pub fn keys_of(spec: &settings::Shortcut, chosen: Option<&Chosen>) -> ShortcutSpec {
+   match chosen {
+      Some(Chosen::Text(text)) => ShortcutSpec::parse(text),
+      _ => None,
+   }
+   .unwrap_or_else(|| {
+      ShortcutSpec {
+         key:   spec.default.key.to_ascii_lowercase().into(),
+         ctrl:  spec.default.ctrl,
+         shift: spec.default.shift,
+         alt:   spec.default.alt,
+      }
+   })
+}
+
+/// The shortcut as the platform's settings page shows it.
+#[must_use]
+pub fn shortcut_setting(spec: &settings::Shortcut, chosen: Option<&Chosen>) -> Setting {
+   Setting {
+      key:         spec.key.clone(),
+      title:       spec.title.clone(),
+      description: spec.description.clone(),
+      control:     Control::Shortcut {
+         keys:    keys_of(spec, chosen).label(),
+         default: keys_of(spec, None).label(),
+      },
+      multiline:   false,
+   }
+}
+
+/// The plugin and setting key of each shortcut [`KeyHold`] has the platform
+/// listen for, by its id.
+static SETTING_KEYS: Mutex<BTreeMap<u64, (String, String)>> = Mutex::new(BTreeMap::new());
+
+/// A shortcut the platform listens for, let go when dropped.
+pub struct KeyHold {
+   id:   u64,
+   keys: ShortcutSpec,
+}
+
+impl Drop for KeyHold {
+   fn drop(&mut self) {
+      lock(&SETTING_KEYS).remove(&self.id);
+      if let Some(platform) = crate::platform() {
+         platform.remove_shortcut(self.id);
+      }
+   }
+}
+
 impl settings::Host for Guest {
+   fn request_restart(&mut self) {
+      crate::request_restart(&self.plugin.name);
+   }
+
+   fn cancel_restart(&mut self) {
+      crate::cancel_restart(&self.plugin.name);
+   }
+
    fn define(&mut self, specs: Vec<settings::Spec>) {
       *lock(&self.plugin.specs) = specs;
+      self.plugin.redact_secrets();
       self.sync_holds();
+      crate::refresh_settings();
+   }
+
+   fn define_shortcuts(&mut self, shortcuts: Vec<settings::Shortcut>) {
+      *lock(&self.plugin.shortcuts) = shortcuts;
+      self.sync_keys();
       crate::refresh_settings();
    }
 
@@ -484,7 +564,10 @@ impl settings::Host for Guest {
          Control::Text(text) | Control::Secret(text) => settings::Value::Text(text),
          Control::Select { chosen, .. } => settings::Value::Text(chosen),
          Control::Number(number) => settings::Value::Number(number),
-         Control::Multi { .. } | Control::Button | Control::Notice { .. } => settings::Value::None,
+         Control::Multi { .. }
+         | Control::Button
+         | Control::Notice { .. }
+         | Control::Shortcut { .. } => settings::Value::None,
       }
    }
 }
@@ -550,6 +633,10 @@ impl gateway::Host for Guest {
       filter: gateway::Filter,
    ) -> Result<Resource<Subscription>, gateway::GatewayError> {
       self.hook(tag, &event, filter, false)
+   }
+
+   fn online_friends(&mut self) -> Option<u32> {
+      crate::presence::online_friends()
    }
 }
 
@@ -1051,11 +1138,80 @@ pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
    Some(current)
 }
 
-/// Paths whose bodies carry passwords, MFA codes and tokens.
-fn private(path: &str) -> bool {
-   ["/auth/", "/oauth2/"]
-      .iter()
-      .any(|prefix| path.starts_with(prefix))
+pub struct GatewaySendHook {
+   id: u64,
+}
+
+impl Drop for GatewaySendHook {
+   fn drop(&mut self) {
+      crate::gateway::unregister_send_hook(self.id);
+   }
+}
+
+impl gateway_send::Host for Guest {
+   fn intercept(
+      &mut self,
+      tag: u32,
+      op: u32,
+   ) -> wasmtime::Result<Result<Resource<GatewaySendHook>, gateway_send::SendError>> {
+      let handler = SendHandler::Wasm {
+         session: self.session.clone(),
+         tag,
+      };
+      let Some(id) = crate::gateway::register_send_hook(&self.plugin.name, op, handler) else {
+         return Ok(Err(gateway_send::SendError::Refused));
+      };
+      Ok(Ok(self.table.push(GatewaySendHook { id })?))
+   }
+}
+
+impl gateway_send::HostSendHook for Guest {
+   fn drop(&mut self, hook: Resource<GatewaySendHook>) -> wasmtime::Result<()> {
+      self.table.delete(hook)?;
+      Ok(())
+   }
+}
+
+/// Runs the wasm send hooks `hooks` in turn on `frame`, a gateway frame with
+/// opcode `op` the client is about to send, each on the `d` the ones before it
+/// left. A gone, busy or trapped store keeps the frame.
+#[must_use]
+pub(crate) fn intercept_gateway_send(hooks: &[WasmSend], op: u32, frame: &str) -> SendAction {
+   let Ok(mut fields) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(frame) else {
+      return SendAction::Pass;
+   };
+   let mut changed = false;
+   for hook in hooks {
+      let Some(session) = hook.session.upgrade() else {
+         continue;
+      };
+      if !crate::gateway::send_hook_registered(hook.id) {
+         continue;
+      }
+      let d = fields.get("d").map_or("null", |d| d.get()).to_owned();
+      let verdict = session.blocking(async |accessor, exports| {
+         let Some(handler) = exports.gateway_send.as_ref() else {
+            return Ok(FrameVerdict::Keep);
+         };
+         handler.call_on_send(accessor, hook.tag, op, d).await
+      });
+      match verdict {
+         Some(FrameVerdict::Drop) => return SendAction::Drop,
+         Some(FrameVerdict::Replace(d)) => {
+            let Ok(d) = RawValue::from_string(d) else {
+               log::warn!("[{}] a gateway send hook's `d` is not JSON, frame kept", hook.plugin);
+               continue;
+            };
+            changed |= fields.get("d").is_none_or(|current| current.get() != d.get());
+            fields.insert("d".to_owned(), d);
+         },
+         Some(FrameVerdict::Keep) | None => {},
+      }
+   }
+   if !changed {
+      return SendAction::Pass;
+   }
+   serde_json::to_string(&fields).map_or(SendAction::Pass, SendAction::Replace)
 }
 
 struct Watch {
@@ -1228,12 +1384,43 @@ async fn api(
    })
 }
 
+impl From<crate::favorites::FavoritesError> for discord::FavoritesError {
+   fn from(err: crate::favorites::FavoritesError) -> Self {
+      match err {
+         crate::favorites::FavoritesError::NoSession => Self::NoSessionYet,
+         crate::favorites::FavoritesError::Network => Self::Network,
+         crate::favorites::FavoritesError::Unreadable => Self::Unreadable,
+      }
+   }
+}
+
 impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
    async fn get(
       accessor: &Accessor<T, Self>,
       path: String,
    ) -> Result<discord::Response, discord::RequestError> {
       api(&owner(accessor), "GET", path, None).await
+   }
+
+   async fn favorite_gifs(
+      accessor: &Accessor<T, Self>,
+   ) -> Result<Vec<discord::FavoriteGif>, discord::FavoritesError> {
+      off_thread(&owner(accessor), || {
+         let gifs = crate::favorites::favorite_gifs()?;
+         Ok(gifs
+            .into_iter()
+            .map(|gif| {
+               discord::FavoriteGif {
+                  url:    gif.url,
+                  src:    gif.src,
+                  width:  gif.width,
+                  height: gif.height,
+               }
+            })
+            .collect())
+      })
+      .await
+      .ok_or(discord::FavoritesError::Network)?
    }
 }
 
@@ -1251,13 +1438,35 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
       api(&owner(accessor), method, request.path, request.body).await
    }
 
+   #[expect(clippy::unused_async_trait_impl, reason = "the generated trait declares it async")]
    async fn command(
-      accessor: &Accessor<T, Self>,
+      _accessor: &Accessor<T, Self>,
       name: String,
-      args: String,
+      _args: String,
    ) -> Result<String, String> {
+      Err(format!("Discord has no {name} command anymore"))
+   }
+
+   async fn mark_read(accessor: &Accessor<T, Self>, guilds: Vec<u64>) -> Result<(), String> {
       off_thread(&owner(accessor), move || {
-         crate::discord::command(&name, &args).map_err(|err| err.to_string())
+         crate::platform()
+            .ok_or(crate::discord::DiscordError::NotStarted)
+            .and_then(|platform| platform.mark_read(&guilds))
+            .map_err(|err| err.to_string())
+      })
+      .await
+      .ok_or("no thread")?
+   }
+
+   async fn set_game_activity(
+      accessor: &Accessor<T, Self>,
+      shown: bool,
+   ) -> Result<(), String> {
+      off_thread(&owner(accessor), move || {
+         crate::platform()
+            .ok_or(crate::discord::DiscordError::NotStarted)
+            .and_then(|platform| platform.set_game_activity(shown))
+            .map_err(|err| err.to_string())
       })
       .await
       .ok_or("no thread")?
@@ -1334,7 +1543,7 @@ fn adds_foreign(plugin: &Shared, before: &[u8], after: &str) -> bool {
 #[must_use]
 pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8]) -> RequestAction {
    use crate::wasm::bindings::exports::sunbird::plugin::discord_write_handler::RequestVerdict;
-   if private(path) {
+   if crate::discord::private(path) {
       return RequestAction::Pass;
    }
    let Some(method_enum) = method_of(method) else {
@@ -1445,7 +1654,7 @@ pub fn intercept_response(
    let Some(method_enum) = method_of(method) else {
       return (status, body);
    };
-   if private(path) {
+   if crate::discord::private(path) {
       return (status, body);
    }
    let watches = lock(&WATCHES)
@@ -1581,6 +1790,22 @@ impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
       .await
       .ok_or("no thread")?
    }
+
+   async fn find_message(accessor: &Accessor<T, Self>, id: u64) -> Option<Resource<Entity>> {
+      let drawn = crate::platform()
+         .and_then(|platform| platform.drawn_message(id))
+         .and_then(|json| serde_json::from_str::<Json>(&json).ok());
+      let message = if let Some(message) = drawn {
+         message
+      } else {
+         let files = crate::state()?.files_dir();
+         off_thread(&owner(accessor), move || crate::store::message(&files, id))
+            .await
+            .flatten()?
+      };
+      let root = Lease::new(&Doc::shared(message), false).root();
+      accessor.with(|mut access| access.get().table.push(root).ok())
+   }
 }
 
 impl http::Host for Guest {
@@ -1671,6 +1896,8 @@ impl<T: Send> native::HostWithStore<T> for HasSelf<Guest> {
 struct Mount {
    session: Weak<Session>,
    tag:     u32,
+   /// The plugin and slot of a button in a mount slot.
+   placed:  Option<(String, MountSlot)>,
 }
 
 static MOUNTS: Mutex<BTreeMap<u64, Mount>> = Mutex::new(BTreeMap::new());
@@ -1683,6 +1910,7 @@ pub enum Mounted {
    Button(u64),
    Shortcut(u64),
    DoubleTap(u64),
+   VoiceJoin(u64),
    Page(u64),
    FolderIcon(u64),
 }
@@ -1709,6 +1937,7 @@ impl Drop for Mounted {
             }
          },
          Self::DoubleTap(id) => actions::remove_tap(id),
+         Self::VoiceJoin(id) => actions::remove_voice_join(id),
          Self::Page(id) => pages::close(id),
          Self::FolderIcon(id) => {
             if let Some(platform) = crate::platform() {
@@ -1793,6 +2022,46 @@ impl Guest {
             // Desktop-only tweaks are switches with nothing to hold on phones.
             Err(ui::UiError::NotOnThisPlatform) => {},
             Err(err) => log::warn!("[{}] {key} holds nothing: {err:?}", self.plugin.name),
+         }
+      }
+      self.sync_keys();
+   }
+
+   /// Has the platform listen for each shortcut's current keys, moving the
+   /// ones the user changed.
+   fn sync_keys(&mut self) {
+      let wanted = {
+         let chosen = lock(&self.plugin.chosen);
+         lock(&self.plugin.shortcuts)
+            .iter()
+            .map(|spec| (spec.key.clone(), keys_of(spec, chosen.get(&spec.key))))
+            .collect::<BTreeMap<_, _>>()
+      };
+      self
+         .keys
+         .retain(|key, held| wanted.get(key) == Some(&held.keys));
+      let Some(platform) = crate::platform() else {
+         return;
+      };
+      for (key, keys) in wanted {
+         if self.keys.contains_key(&key) {
+            continue;
+         }
+         if keys.key.is_empty() || !(keys.ctrl || keys.alt) {
+            log::warn!(
+               "[{}] shortcut {key} needs a key held with Ctrl or Alt",
+               self.plugin.name
+            );
+            continue;
+         }
+         let id = next_id();
+         match platform.add_shortcut(id, keys.clone()) {
+            Ok(()) => {
+               lock(&SETTING_KEYS).insert(id, (self.plugin.name.clone(), key.clone()));
+               self.keys.insert(key, KeyHold { id, keys });
+            },
+            Err(UiRefusal::NotOnThisPlatform) => {},
+            Err(err) => log::warn!("[{}] shortcut {key}: {err:?}", self.plugin.name),
          }
       }
    }
@@ -1959,6 +2228,7 @@ impl Guest {
          mounts.insert(button, Mount {
             session: self.session.clone(),
             tag,
+            placed: None,
          });
       }
       for button in &before {
@@ -1988,8 +2258,56 @@ impl ui::HostUserPanel for Guest {
    }
 }
 
+impl Guest {
+   /// A node drawing `made`, a control only the platform's own component
+   /// draws, where the platform has it.
+   fn create_control(
+      &mut self,
+      tag: u32,
+      control: PageControl,
+      made: Made,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .page_control(control)
+         .map_err(refusal)?;
+      self
+         .table
+         .push(Node(NodeData::new(tag, made)))
+         .map_err(|_| ui::UiError::NotOnThisPlatform)
+   }
+
+   /// Swaps what `node` draws for `made`, of the same kind of control. The
+   /// plugin's pick or state replaces the user's.
+   fn update_made(&self, node: &Resource<Node>, made: Made) -> Result<(), ui::UiError> {
+      let tree = self.tree(node)?;
+      let mut data = lock(&tree);
+      if std::mem::discriminant(&data.made) != std::mem::discriminant(&made) {
+         return Err(ui::UiError::WrongKind);
+      }
+      data.made = made;
+      data.typed = None;
+      drop(data);
+      pages::redraw(&tree);
+      Ok(())
+   }
+}
+
+/// Refuses a slider Discord's `SliderState::new` would panic on (a range
+/// running backwards) or that could never move.
+fn check_slider(slider: &ui::Slider) -> Result<(), ui::UiError> {
+   let finite = [slider.min, slider.max, slider.step, slider.value]
+      .into_iter()
+      .chain(slider.marks.iter().map(|mark| mark.value))
+      .all(f32::is_finite);
+   if !finite || slider.min >= slider.max || slider.step <= 0.0 {
+      return Err(ui::UiError::Invalid);
+   }
+   Ok(())
+}
+
 fn button_of(node: &NodeData) -> Option<ButtonSpec> {
-   let ui::Component::Button(button) = &node.component else {
+   let Some(ui::Component::Button(button)) = node.component() else {
       return None;
    };
    let menu = node
@@ -1997,7 +2315,7 @@ fn button_of(node: &NodeData) -> Option<ButtonSpec> {
       .iter()
       .filter_map(|child| {
          let child = lock(child);
-         let ui::Component::Toggle(toggle) = &child.component else {
+         let Some(ui::Component::Toggle(toggle)) = child.component() else {
             return None;
          };
          Some(MenuEntry {
@@ -2047,7 +2365,7 @@ impl ui::HostNode for Guest {
       self.allowed(&component)?;
       self
          .table
-         .push(Node(NodeData::new(tag, component)))
+         .push(Node(NodeData::new(tag, Made::Component(component))))
          .map_err(|_| ui::UiError::NotOnThisPlatform)
    }
 
@@ -2055,10 +2373,10 @@ impl ui::HostNode for Guest {
       self.allowed(&component)?;
       let tree = self.tree(&node)?;
       let mut data = lock(&tree);
-      if kind_of(&data.component) != kind_of(&component) {
+      if data.component().map(kind_of) != Some(kind_of(&component)) {
          return Err(ui::UiError::WrongKind);
       }
-      data.component = component;
+      data.made = Made::Component(component);
       drop(data);
       update_mounted(&tree);
       pages::redraw(&tree);
@@ -2130,10 +2448,118 @@ impl ui::HostNode for Guest {
       pages::redraw(&tree);
    }
 
+   fn create_select(
+      &mut self,
+      tag: u32,
+      select: ui::Select,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self
+         .table
+         .push(Node(NodeData::new(tag, Made::Select(select))))
+         .map_err(|_| ui::UiError::NotOnThisPlatform)
+   }
+
+   fn update_select(
+      &mut self,
+      node: Resource<Node>,
+      select: ui::Select,
+   ) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Select(select))
+   }
+
+   fn create_segmented(
+      &mut self,
+      tag: u32,
+      select: ui::Select,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Segmented, Made::Segmented(select))
+   }
+
+   fn update_segmented(
+      &mut self,
+      node: Resource<Node>,
+      select: ui::Select,
+   ) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Segmented(select))
+   }
+
+   fn create_radio(
+      &mut self,
+      tag: u32,
+      select: ui::Select,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Radio, Made::Radio(select))
+   }
+
+   fn update_radio(&mut self, node: Resource<Node>, select: ui::Select) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Radio(select))
+   }
+
+   fn create_checkbox(
+      &mut self,
+      tag: u32,
+      checkbox: ui::Checkbox,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Checkbox, Made::Checkbox(checkbox))
+   }
+
+   fn update_checkbox(
+      &mut self,
+      node: Resource<Node>,
+      checkbox: ui::Checkbox,
+   ) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Checkbox(checkbox))
+   }
+
+   fn create_badge(&mut self, tag: u32, badge: ui::Badge) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Badge, Made::Badge(badge))
+   }
+
+   fn update_badge(&mut self, node: Resource<Node>, badge: ui::Badge) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Badge(badge))
+   }
+
+   fn create_progress(
+      &mut self,
+      tag: u32,
+      progress: ui::Progress,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Progress, Made::Progress(progress))
+   }
+
+   fn update_progress(
+      &mut self,
+      node: Resource<Node>,
+      progress: ui::Progress,
+   ) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Progress(progress))
+   }
+
+   fn create_slider(
+      &mut self,
+      tag: u32,
+      slider: ui::Slider,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      check_slider(&slider)?;
+      self.create_control(tag, PageControl::Slider, Made::Slider(slider))
+   }
+
+   fn update_slider(
+      &mut self,
+      node: Resource<Node>,
+      slider: ui::Slider,
+   ) -> Result<(), ui::UiError> {
+      check_slider(&slider)?;
+      self.update_made(&node, Made::Slider(slider))
+   }
+
    fn set_code_highlight(&mut self, node: Resource<Node>, enabled: bool) -> Result<(), ui::UiError> {
       let tree = self.tree(&node)?;
       let mut data = lock(&tree);
-      if !matches!(&data.component, ui::Component::Text(text) if text.style == ui::TextStyle::Code) {
+      let code = |component: &ui::Component| {
+         matches!(component, ui::Component::Text(text) if text.style == ui::TextStyle::Code)
+      };
+      if !data.component().is_some_and(code) {
          return Err(ui::UiError::WrongKind);
       }
       data.highlight = enabled;
@@ -2191,7 +2617,8 @@ impl ui::Host for Guest {
       node.mounted = Some(id);
       lock(&MOUNTS).insert(id, Mount {
          session: self.session.clone(),
-         tag:    node.tag,
+         tag:     node.tag,
+         placed:  Some((self.plugin.name.clone(), slot)),
       });
       drop(node);
       self
@@ -2240,6 +2667,7 @@ impl ui::Host for Guest {
       lock(&MOUNTS).insert(id, Mount {
          session: self.session.clone(),
          tag,
+         placed: None,
       });
       self
          .table
@@ -2261,6 +2689,18 @@ impl ui::Host for Guest {
       self
          .table
          .push(Mounted::DoubleTap(id))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn hook_voice_join_requests(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
+      if !self.voice_handler {
+         return Err(ui::UiError::Invalid);
+      }
+      let id = next_id();
+      actions::add_voice_join(id, self.session.clone(), tag)?;
+      self
+         .table
+         .push(Mounted::VoiceJoin(id))
          .map_err(|_| ui::UiError::Failed)
    }
 
@@ -2292,6 +2732,15 @@ impl ui::Host for Guest {
       root: Resource<Node>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       self.show_page(title, &root, None)
+   }
+
+   fn open_dialog(
+      &mut self,
+      dialog: ui::Dialog,
+      root: Resource<Node>,
+      footer: Option<Resource<Node>>,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      self.show_dialog(dialog, &root, footer.as_ref())
    }
 
    fn decorate(
@@ -2431,7 +2880,32 @@ pub(crate) fn place_here() -> Place {
 
 /// Sends a press to the plugin that mounted the button with platform id `id`.
 pub fn pressed(id: u64) {
-   send_mounted(id, None, UiEvent::Press);
+   let setting = lock(&SETTING_KEYS).get(&id).cloned();
+   match setting {
+      Some((plugin, key)) => crate::press(&plugin, &key),
+      None => send_mounted(id, None, UiEvent::Press),
+   }
+}
+
+/// The slots `plugin` has a button in.
+#[must_use]
+pub fn slots(plugin: &str) -> Vec<MountSlot> {
+   lock(&MOUNTS)
+      .values()
+      .filter_map(|mount| mount.placed.as_ref())
+      .filter(|(owner, _)| owner == plugin)
+      .map(|&(_, slot)| slot)
+      .collect()
+}
+
+/// Presses the button `plugin` has in `slot`, and whether it has one.
+#[must_use]
+pub fn press_slot(plugin: &str, slot: MountSlot) -> bool {
+   let id = lock(&MOUNTS).iter().find_map(|(&id, mount)| {
+      let (owner, placed) = mount.placed.as_ref()?;
+      (owner == plugin && *placed == slot).then_some(id)
+   });
+   id.inspect(|&id| pressed(id)).is_some()
 }
 
 /// A press on the dropdown row of button `id` sending `toggled` to `tag`.
